@@ -12,11 +12,14 @@
       runs: [],
       selectedIds: [],
       chartRuns: [],
+      runDetailsCache: {},
       histories: {},
       historyRevisions: {},
       hiddenMetrics: [],
       metricOrder: [],
       draggedMetric: null,
+      dropTargetMetric: null,
+      dropTargetEnd: false,
       chartsPerRow: 4,
       viewportWidth: window.innerWidth,
       fullscreenMetric: null,
@@ -119,12 +122,22 @@
 
       reconcileSelection(hadRuns) {
         const present = new Set(this.runs.map(run => run.id));
+        for (const id of Object.keys(this.runDetailsCache)) {
+          if (!present.has(id)) delete this.runDetailsCache[id];
+        }
+        for (const key of Object.keys(this.histories)) {
+          if (!present.has(JSON.parse(key)[0])) {
+            delete this.histories[key];
+            delete this.historyRevisions[key];
+          }
+        }
         this.selectedIds = this.selectedIds.filter(id => present.has(id));
         const firstLiveRuns = !hadRuns && this.runs.length > 0 && !this._selectionInitialized;
         if ((!this._selectionInitialized || firstLiveRuns) && !this.selectedIds.length && this.runs.length) {
           this.selectedIds = [this.runs[0].id];
         }
         this._selectionInitialized = true;
+        this.pruneSelectionCharts();
       },
 
       async refreshSnapshot(background = false) {
@@ -177,26 +190,97 @@
         this.selectedIds = this.isSelected(id)
           ? this.selectedIds.filter(value => value !== id)
           : [...this.selectedIds, id];
-        this.loadSelectedRuns(false);
+        this.refreshChartSelection();
       },
 
       selectAllRuns() {
         this.selectedIds = [...new Set([...this.selectedIds, ...this.filteredRuns().map(run => run.id)])];
-        this.loadSelectedRuns(false);
+        this.refreshChartSelection();
       },
 
       selectNone() {
         this.selectedIds = [];
-        this.loadSelectedRuns(false);
+        this.refreshChartSelection();
       },
 
-      loadSelectedRuns(background = false) {
+      missingChartData(id) {
+        const run = this.runDetailsCache[id];
+        if (!run) return true;
+        return (run.metrics || []).some(metric => {
+          const key = historyKey(id, metric);
+          return !this.histories[key] || this.historyRevisions[key] !== run.revision;
+        });
+      },
+
+      pruneSelectionCharts() {
+        this.chartRuns = this.selectedIds.map(id => this.runDetailsCache[id]).filter(Boolean);
+        if (!this.selectedIds.length) this.closeFullscreen();
+        else if (this.fullscreenMetric && !this.metrics().includes(this.fullscreenMetric)) this.closeFullscreen();
+        return this.selectedIds.filter(id => this.missingChartData(id));
+      },
+
+      refreshChartSelection() {
+        const missing = this.pruneSelectionCharts();
+        if (!missing.length) {
+          // Cached selection changes need no request. Invalidate any older
+          // response so it cannot put a removed series back when it arrives.
+          this._chartSequence += 1;
+          this._chartQueued = false;
+          this.chartLoading = false;
+          return;
+        }
+        this.loadNewRuns(missing);
+      },
+
+      async loadNewRuns(ids) {
+        const sequence = ++this._chartSequence;
+        this._chartQueued = false;
+        this.chartLoading = false;
+        try {
+          const payload = await this.request(`/charts?runs=${encodeURIComponent(ids.join(','))}&known=%7B%7D&max_points=1000`);
+          if (sequence !== this._chartSequence) return;
+          this.mergeChartPayload(payload);
+          this.error = '';
+        } catch (error) {
+          if (sequence === this._chartSequence) this.error = error.message || String(error);
+        }
+      },
+
+      mergeChartPayload(payload) {
+        const details = payload.runs || [];
+        const histories = { ...this.histories };
+        const revisions = { ...this.historyRevisions };
+        for (const run of details) {
+          this.runDetailsCache[run.id] = run;
+          const returned = payload.histories?.[run.id] || {};
+          for (const metric of run.metrics || []) {
+            const key = historyKey(run.id, metric);
+            const history = returned[metric];
+            if (history) {
+              histories[key] = history;
+              revisions[key] = run.revision;
+            } else if (!histories[key] || revisions[key] !== run.revision) {
+              throw new Error(`Server omitted history for ${run.name} / ${metric}`);
+            }
+          }
+        }
+        this.histories = histories;
+        this.historyRevisions = revisions;
+        this.pruneSelectionCharts();
+        if (this.detailRun) {
+          const refreshed = details.find(run => run.id === this.detailRun.id);
+          if (refreshed) this.detailRun = refreshed;
+        }
+      },
+
+      loadSelectedRuns(background = false, showLoading = true) {
+
         // Live revisions coalesce behind the current request instead of cancelling
         // it forever. A foreground selection change still invalidates stale work.
         if (!background || !this._chartWorker) this._chartSequence += 1;
         this._chartQueued = true;
         if (!background) {
-          this.chartLoading = true;
+          if (showLoading) this.chartLoading = true;
           this._chartUrgent = true;
           this._chartThrottleCancel?.();
         }
@@ -255,8 +339,6 @@
           if (sequence === this._chartSequence) {
             this.closeFullscreen();
             this.chartRuns = [];
-            this.histories = {};
-            this.historyRevisions = {};
           }
           return;
         }
@@ -265,34 +347,7 @@
           const known = encodeURIComponent(JSON.stringify(this.knownChartRevisions()));
           const payload = await this.request(`/charts?runs=${encodeURIComponent(ids.join(','))}&known=${known}&max_points=1000`);
           if (sequence !== this._chartSequence) return;
-          const details = payload.runs || [];
-          this.chartRuns = details;
-          if (this.fullscreenMetric && !this.metrics().includes(this.fullscreenMetric)) this.closeFullscreen();
-          if (this.detailRun) {
-            const refreshed = details.find(run => run.id === this.detailRun.id);
-            if (refreshed) this.detailRun = refreshed;
-          }
-
-          const nextHistories = {};
-          const nextRevisions = {};
-          for (const run of details) {
-            const returned = payload.histories?.[run.id] || {};
-            for (const metric of run.metrics || []) {
-              const key = historyKey(run.id, metric);
-              const history = returned[metric];
-              if (history) {
-                nextHistories[key] = history;
-                nextRevisions[key] = run.revision;
-              } else if (this.histories[key] && this.historyRevisions[key] === run.revision) {
-                nextHistories[key] = this.histories[key];
-                nextRevisions[key] = run.revision;
-              } else {
-                throw new Error(`Server omitted history for ${run.name} / ${metric}`);
-              }
-            }
-          }
-          this.histories = nextHistories;
-          this.historyRevisions = nextRevisions;
+          this.mergeChartPayload(payload);
           this.error = '';
         } catch (error) {
           if (sequence === this._chartSequence) this.error = error.message || String(error);
@@ -309,20 +364,41 @@
 
       startMetricDrag(event, metric) {
         this.draggedMetric = metric;
+        this.dropTargetMetric = null;
+        this.dropTargetEnd = false;
         event.dataTransfer.effectAllowed = 'move';
         event.dataTransfer.setData('text/plain', metric);
       },
 
-      endMetricDrag() { this.draggedMetric = null; },
+      overMetric(event, target) {
+        event.dataTransfer.dropEffect = 'move';
+        this.dropTargetMetric = target;
+        this.dropTargetEnd = target === null;
+      },
+
+      leaveMetric(event) {
+        if (event.currentTarget.contains(event.relatedTarget)) return;
+        this.dropTargetMetric = null;
+        this.dropTargetEnd = false;
+      },
+
+      endMetricDrag() {
+        this.draggedMetric = null;
+        this.dropTargetMetric = null;
+        this.dropTargetEnd = false;
+      },
 
       dropMetric(target) {
         const dragged = this.draggedMetric;
-        if (!dragged) return;
+        if (!dragged) {
+          this.endMetricDrag();
+          return;
+        }
         const order = this.metrics().filter(metric => metric !== dragged);
         const index = target ? order.indexOf(target) : order.length;
         order.splice(index < 0 ? order.length : index, 0, dragged);
         this.metricOrder = order;
-        this.draggedMetric = null;
+        this.endMetricDrag();
       },
 
       moveMetricBy(metric, offset) {
@@ -416,6 +492,8 @@
           const run = await this.request(`/run?id=${encodeURIComponent(id)}`);
           if (sequence !== this._detailSequence) return;
           this.detailRun = run;
+          this.runDetailsCache[id] = run;
+          this.pruneSelectionCharts();
         } catch (error) {
           if (sequence === this._detailSequence) this.announce(error.message || String(error));
         } finally {
@@ -435,7 +513,10 @@
         this.drawerOpen = true;
       },
 
-      closeDrawer() { this.drawerOpen = false; },
+      closeDrawer() {
+        this.drawerOpen = false;
+        this.endMetricDrag();
+      },
 
       projects() { return [...new Set(this.runs.map(run => run.project))].sort((a, b) => a.localeCompare(b)); },
 

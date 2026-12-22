@@ -128,8 +128,8 @@ wandb.finish()</pre></section></template>
                 <template x-for="metric in $store.tracker.visibleMetrics()" :key="metric">
                   <article class="metric-chart-panel" :class="{ 'is-fullscreen': $store.tracker.fullscreenMetric === metric }" :role="$store.tracker.fullscreenMetric === metric ? 'dialog' : null" :aria-modal="$store.tracker.fullscreenMetric === metric ? 'true' : null">
                     <header class="metric-chart-header">
-                      <div><p class="eyebrow">Metric</p><h2 x-text="metric"></h2></div>
-                      <div class="metric-chart-meta"><span x-text="$store.tracker.totalPoints(metric) + ' points'"></span><span x-show="$store.tracker.isDownsampled(metric)">downsampled</span><strong>drag to zoom</strong><button class="fullscreen-toggle" type="button" @click="$store.tracker.toggleFullscreen(metric)" :aria-label="($store.tracker.fullscreenMetric === metric ? 'Exit fullscreen for ' : 'Fullscreen ') + metric" x-text="$store.tracker.fullscreenMetric === metric ? 'Exit fullscreen' : 'Fullscreen'"></button></div>
+                      <div class="metric-title"><h2 x-text="metric"></h2></div>
+                      <div class="metric-chart-meta"><span x-text="$store.tracker.totalPoints(metric) + ' pts'"></span><span x-show="$store.tracker.isDownsampled(metric)" title="Downsampled">~</span><button class="fullscreen-toggle" type="button" @click="$store.tracker.toggleFullscreen(metric)" :aria-label="($store.tracker.fullscreenMetric === metric ? 'Exit fullscreen for ' : 'Fullscreen ') + metric" x-text="$store.tracker.fullscreenMetric === metric ? '×' : '⛶'"></button></div>
                     </header>
                     <div class="metric-legend" aria-label="Runs in this chart">
                       <template x-for="series in $store.tracker.seriesForMetric(metric)" :key="series.run.id"><button type="button" @click="$store.tracker.openRunDetails(series.run.id)" :title="'Inspect ' + series.run.name"><i :style="'background:' + series.color"></i><span x-text="series.run.name"></span><small x-text="series.run.group || series.run.project"></small></button></template>
@@ -156,12 +156,12 @@ wandb.finish()</pre></section></template>
         <section class="drawer-section"><div class="drawer-section-heading"><h2>Visible metrics</h2><span x-text="$store.tracker.visibleMetrics().length + ' / ' + $store.tracker.metrics().length"></span></div><div class="selection-actions metric-actions"><button type="button" @click="$store.tracker.showAllMetrics()">Show all</button><button type="button" @click="$store.tracker.hideAllMetrics()" :disabled="!$store.tracker.metrics().length">Hide all</button></div></section>
         <div class="metric-toggle-list" @dragover.prevent>
           <template x-for="metric in $store.tracker.metrics()" :key="metric">
-            <div class="metric-toggle-row" :class="{ 'is-dragging': $store.tracker.draggedMetric === metric }" @dragover.prevent @drop.stop.prevent="$store.tracker.dropMetric(metric)">
+            <div class="metric-toggle-row" :class="{ 'is-dragging': $store.tracker.draggedMetric === metric, 'is-drop-target': $store.tracker.dropTargetMetric === metric }" @dragover.prevent="$store.tracker.overMetric($event, metric)" @dragleave="$store.tracker.leaveMetric($event)" @drop.stop.prevent="$store.tracker.dropMetric(metric)">
               <span class="metric-drag-handle" draggable="true" role="button" tabindex="0" aria-label="Reorder metric" @dragstart="$store.tracker.startMetricDrag($event, metric)" @dragend="$store.tracker.endMetricDrag()" @keydown.up.prevent="$store.tracker.moveMetricBy(metric, -1)" @keydown.down.prevent="$store.tracker.moveMetricBy(metric, 1)">⠿</span>
               <button class="metric-toggle-button" type="button" @click="$store.tracker.toggleMetric(metric)" :aria-pressed="!$store.tracker.metricHidden(metric)"><span class="toggle-check"><svg class="icon"><use href="#icon-check"/></svg></span><span x-text="metric"></span><small x-text="$store.tracker.seriesForMetric(metric).length + ' series'"></small></button>
             </div>
           </template>
-          <div class="metric-drop-end" x-show="$store.tracker.draggedMetric" @dragover.prevent @drop.stop.prevent="$store.tracker.dropMetric(null)" aria-hidden="true"></div>
+          <div class="metric-drop-end" :class="{ 'is-drop-target': $store.tracker.dropTargetEnd }" x-show="$store.tracker.draggedMetric" @dragover.prevent="$store.tracker.overMetric($event, null)" @dragleave="$store.tracker.leaveMetric($event)" @drop.stop.prevent="$store.tracker.dropMetric(null)" aria-hidden="true"></div>
           <template x-if="!$store.tracker.metrics().length"><div class="drawer-empty">Select one or more runs with logged metrics.</div></template>
         </div>
         <section class="drawer-section database-section"><h2>Local database</h2><p x-text="$store.tracker.database" :title="$store.tracker.database"></p></section>
