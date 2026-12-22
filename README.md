@@ -73,8 +73,11 @@ The vendored Alpine.js application provides:
 
 - Project and group filters, full-text run search, status filtering, and filtered select-all/select-none controls.
 - One unified chart workspace: every selected run contributes curves to every applicable metric chart, with all metrics visible by default.
-- A width-responsive chart grid with a 1–8 column slider (four columns on wide screens by default), a 3:2 aspect ratio, and per-chart fullscreen, plus drag-to-zoom on the x axis, y-axis refitting, and double-click/button reset.
-- A right-hand inspector for run configuration, notes, latest values, and metric visibility toggles.
+- A width-responsive chart grid with a 1–8 column slider (four columns on wide screens by default), a 3:2 aspect ratio, and per-chart fullscreen.
+- Synchronized x-axis zoom and reset across every chart, with y-axis refitting and zoom preserved during live updates.
+- A fullscreen run inspector for configuration, notes, latest values, and metadata, separate from right-hand chart layout and metric controls.
+- Revision-aware batch chart loading with bounded server-side history caching and coalesced live refreshes.
+- Browser-local persistence for selected runs, hidden metrics, column count, and drag-reordered metric charts.
 - Responsive navigation, reconnecting/offline states, and accessible empty/error states.
 - A local DarkQuark theme with no CDN assets, JavaScript build, or Python web framework.
 

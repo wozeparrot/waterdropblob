@@ -192,6 +192,32 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(result["points"][-1]["step"], 99)
         self.assertEqual([point["step"] for point in result["points"]], sorted(point["step"] for point in result["points"]))
 
+  def test_chart_data_returns_only_stale_histories(self) -> None:
+    other_id = "other-run"
+    self.create()
+    self.create(run_id=other_id, name="other")
+    self.store.write(self.run_id, [(0, {"loss": 1, "accuracy": 0.1}, 100.0), (1, {"loss": 0.5, "accuracy": 0.2}, 101.0)])
+    self.store.write(other_id, [(0, {"loss": 2}, 100.0)])
+
+    payload = self.store.chart_data([self.run_id, other_id])
+    self.assertEqual([run["id"] for run in payload["runs"]], [self.run_id, other_id])
+    self.assertEqual(payload["histories"][self.run_id]["loss"]["total"], 2)
+    self.assertEqual(payload["histories"][other_id]["loss"]["total"], 1)
+    revisions = {run["id"]: run["revision"] for run in payload["runs"]}
+    cached = self.store.chart_data([self.run_id, other_id], known_revisions=revisions)
+    self.assertEqual(cached["histories"], {})
+
+    # Cached results cannot be mutated by callers.
+    first = self.store.history(self.run_id, "loss")
+    first["points"][0]["value"] = 999
+    self.assertEqual(self.store.history(self.run_id, "loss")["points"][0]["value"], 1)
+
+    self.store.write(self.run_id, [(2, {"loss": 0.25}, 102.0)])
+    changed = self.store.chart_data([self.run_id, other_id], known_revisions=revisions)
+    self.assertEqual(set(changed["histories"]), {self.run_id})
+    self.assertEqual(changed["histories"][self.run_id]["loss"]["total"], 3)
+    self.assertEqual(changed["histories"][self.run_id]["accuracy"]["total"], 2)
+
   def test_export_never_splits_a_revision(self) -> None:
     self.create()
     self.store.write(

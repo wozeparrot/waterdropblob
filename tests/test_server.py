@@ -8,6 +8,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import urllib.parse
 from email.message import Message
 from http import HTTPStatus
 
@@ -99,6 +100,19 @@ class ServerTests(unittest.TestCase):
     self.assertEqual(status, HTTPStatus.BAD_REQUEST)
     status, _, _ = self.request("/api/v1/run?id=missing")
     self.assertEqual(status, HTTPStatus.NOT_FOUND)
+
+  def test_chart_batch_endpoint(self) -> None:
+    status, body, _ = self.request(f"/api/v1/charts?runs={self.run_id}&max_points=1000&known=%7B%7D")
+    self.assertEqual(status, HTTPStatus.OK)
+    payload = json.loads(body)
+    self.assertEqual(payload["runs"][0]["id"], self.run_id)
+    self.assertEqual(payload["histories"][self.run_id]["loss"]["points"][0]["value"], 1.0)
+    known = urllib.parse.quote(json.dumps({self.run_id: payload["runs"][0]["revision"]}))
+    status, body, _ = self.request(f"/api/v1/charts?runs={self.run_id}&known={known}")
+    self.assertEqual(status, HTTPStatus.OK)
+    self.assertEqual(json.loads(body)["histories"], {})
+    status, _, _ = self.request(f"/api/v1/charts?runs={self.run_id}&known=not-json")
+    self.assertEqual(status, HTTPStatus.BAD_REQUEST)
 
   def test_host_origin_and_static_containment(self) -> None:
     status, body, headers = self.request("/")

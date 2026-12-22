@@ -147,7 +147,6 @@
       svg.appendChild(node('line', { x1: px, x2: px, y1: margin.top, y2: height - margin.bottom, class: 'chart-grid' }));
       svg.appendChild(node('text', { x: px, y: height - 12, 'text-anchor': index === 0 ? 'start' : index === xTickCount - 1 ? 'end' : 'middle', class: 'chart-axis' }, label));
     }
-    svg.appendChild(node('text', { x: width - margin.right, y: height - 12, 'text-anchor': 'end', class: 'chart-axis', transform: `translate(0 -17)` }, 'step →'));
 
     const lines = node('g', { 'clip-path': `url(#${clipId})` });
     for (const entry of series) {
@@ -261,6 +260,7 @@
         state.zoom = { min: Math.min(first, second), max: Math.max(first, second) };
         state.force = true;
         draw(container);
+        notifyZoom(state);
       }
     }
 
@@ -289,7 +289,7 @@
       container._wdbResizeObserver.disconnect();
       container._wdbResizeObserver = null;
     }
-    const zoom = container._wdbChart?.zoom || null;
+    const zoom = Object.prototype.hasOwnProperty.call(options, 'zoom') ? options.zoom : (container._wdbChart?.zoom || null);
     container._wdbChart = { series, options, zoom, force: true, lastWidth: 0, lastHeight: 0 };
     draw(container);
     if (typeof ResizeObserver !== 'undefined') {
@@ -306,12 +306,19 @@
     }
   }
 
+  function notifyZoom(state) {
+    if (typeof state.options.onZoom === 'function') {
+      state.options.onZoom(state.zoom ? { min: state.zoom.min, max: state.zoom.max } : null);
+    }
+  }
+
   function resetZoom(container) {
     const state = container?._wdbChart;
     if (!state?.zoom) return;
     state.zoom = null;
     state.force = true;
     draw(container);
+    notifyZoom(state);
   }
 
   window.WDBCharts = { render, resetZoom, format, palette };

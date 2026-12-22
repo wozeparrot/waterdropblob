@@ -260,6 +260,29 @@ def make_handler(static_dir: Path) -> type[BaseHTTPRequestHandler]:
         except KeyError:
           self._json({"error": "unknown run"}, 404)
         return
+      if parsed.path == "/api/v1/charts":
+        raw_ids = query.get("runs", [""])[0]
+        run_ids = [run_id for run_id in raw_ids.split(",") if run_id]
+        try:
+          max_points = int(query.get("max_points", ["1000"])[0])
+          if not 2 <= max_points <= 10_000:
+            raise ValueError
+          raw_known = json.loads(query.get("known", ["{}"])[0])
+          if not isinstance(raw_known, dict):
+            raise ValueError
+          known: dict[str, int] = {}
+          for run_id, revision in raw_known.items():
+            if not isinstance(run_id, str) or isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+              raise ValueError
+            known[run_id] = revision
+        except (ValueError, json.JSONDecodeError):
+          self._json({"error": "runs/max_points/known are invalid"}, 400)
+          return
+        try:
+          self._json(self.app.observer.store.chart_data(run_ids, max_points=max_points, known_revisions=known))
+        except KeyError:
+          self._json({"error": "unknown run"}, 404)
+        return
       if parsed.path == "/api/v1/history":
         run_id = query.get("run", [""])[0]
         metric = query.get("metric", [""])[0]

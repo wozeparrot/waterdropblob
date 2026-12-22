@@ -4,6 +4,8 @@
   const COLORS = window.WDBCharts.palette;
   const api = path => `/api/v1${path}`;
   const historyKey = (runId, metric) => JSON.stringify([runId, metric]);
+  const PREFERENCES_KEY = 'waterdropblob.charts.v1';
+  const BACKGROUND_REFRESH_MS = 1000;
 
   document.addEventListener('alpine:init', () => {
     Alpine.store('tracker', {
@@ -13,12 +15,15 @@
       histories: {},
       historyRevisions: {},
       hiddenMetrics: [],
+      metricOrder: [],
+      draggedMetric: null,
       chartsPerRow: 4,
       viewportWidth: window.innerWidth,
       fullscreenMetric: null,
+      sharedZoom: null,
+      runDetailsOpen: false,
       detailRun: null,
       drawerOpen: false,
-      drawerTab: 'charts',
       chartLoading: false,
       detailLoading: false,
       query: '',
@@ -40,6 +45,9 @@
       _chartSequence: 0,
       _chartWorker: null,
       _chartQueued: false,
+      _chartUrgent: false,
+      _chartThrottleCancel: null,
+      _lastChartLoadAt: 0,
       _detailSequence: 0,
       _noticeSequence: 0,
       _selectionInitialized: false,
@@ -60,9 +68,36 @@
         }
       },
 
+      restorePreferences() {
+        try {
+          const saved = JSON.parse(localStorage.getItem(PREFERENCES_KEY) || 'null');
+          if (!saved || typeof saved !== 'object') return;
+          if (Array.isArray(saved.selectedIds)) {
+            this.selectedIds = [...new Set(saved.selectedIds.filter(value => typeof value === 'string'))];
+            this._selectionInitialized = true;
+          }
+          if (Array.isArray(saved.hiddenMetrics)) this.hiddenMetrics = saved.hiddenMetrics.filter(value => typeof value === 'string');
+          if (Array.isArray(saved.metricOrder)) this.metricOrder = saved.metricOrder.filter(value => typeof value === 'string');
+          if (Number.isInteger(saved.chartsPerRow)) this.chartsPerRow = Math.max(1, Math.min(8, saved.chartsPerRow));
+        } catch { /* Local storage can be unavailable or contain old/corrupt data. */ }
+      },
+
+      savePreferences() {
+        try {
+          localStorage.setItem(PREFERENCES_KEY, JSON.stringify({
+            selectedIds: [...this.selectedIds],
+            hiddenMetrics: [...this.hiddenMetrics],
+            chartsPerRow: Number(this.chartsPerRow),
+            metricOrder: [...this.metricOrder],
+          }));
+        } catch { /* Preferences are optional; tracking must continue without them. */ }
+      },
+
       async start() {
         if (this._started) return;
         this._started = true;
+        this.restorePreferences();
+        Alpine.effect(() => this.savePreferences());
         window.addEventListener('online', () => { this.offline = false; this.refresh(); });
         window.addEventListener('offline', () => { this.offline = true; this.connected = false; });
         window.addEventListener('beforeunload', () => this._events?.close());
@@ -85,7 +120,7 @@
       reconcileSelection(hadRuns) {
         const present = new Set(this.runs.map(run => run.id));
         this.selectedIds = this.selectedIds.filter(id => present.has(id));
-        const firstLiveRuns = !hadRuns && this.runs.length > 0;
+        const firstLiveRuns = !hadRuns && this.runs.length > 0 && !this._selectionInitialized;
         if ((!this._selectionInitialized || firstLiveRuns) && !this.selectedIds.length && this.runs.length) {
           this.selectedIds = [this.runs[0].id];
         }
@@ -160,12 +195,34 @@
         // it forever. A foreground selection change still invalidates stale work.
         if (!background || !this._chartWorker) this._chartSequence += 1;
         this._chartQueued = true;
-        if (!background) this.chartLoading = true;
+        if (!background) {
+          this.chartLoading = true;
+          this._chartUrgent = true;
+          this._chartThrottleCancel?.();
+        }
         if (this._chartWorker) return this._chartWorker;
         this._chartWorker = (async () => {
           try {
             while (this._chartQueued) {
               this._chartQueued = false;
+              if (!this._chartUrgent) {
+                const remaining = Math.max(0, BACKGROUND_REFRESH_MS - (performance.now() - this._lastChartLoadAt));
+                if (remaining > 0) {
+                  await new Promise(resolve => {
+                    const timer = window.setTimeout(() => {
+                      this._chartThrottleCancel = null;
+                      resolve();
+                    }, remaining);
+                    this._chartThrottleCancel = () => {
+                      window.clearTimeout(timer);
+                      this._chartThrottleCancel = null;
+                      resolve();
+                    };
+                  });
+                }
+              }
+              this._chartUrgent = false;
+              this._lastChartLoadAt = performance.now();
               const sequence = this._chartSequence;
               try {
                 await this._loadChartData(sequence);
@@ -181,6 +238,18 @@
         return this._chartWorker;
       },
 
+      knownChartRevisions() {
+        const known = {};
+        for (const run of this.chartRuns) {
+          const metrics = run.metrics || [];
+          if (metrics.length && metrics.every(metric => {
+            const key = historyKey(run.id, metric);
+            return this.histories[key] && this.historyRevisions[key] === run.revision;
+          })) known[run.id] = run.revision;
+        }
+        return known;
+      },
+
       async _loadChartData(sequence) {
         if (!this.selectedIds.length) {
           if (sequence === this._chartSequence) {
@@ -193,8 +262,10 @@
         }
         try {
           const ids = [...this.selectedIds];
-          const details = await Promise.all(ids.map(id => this.request(`/run?id=${encodeURIComponent(id)}`)));
+          const known = encodeURIComponent(JSON.stringify(this.knownChartRevisions()));
+          const payload = await this.request(`/charts?runs=${encodeURIComponent(ids.join(','))}&known=${known}&max_points=1000`);
           if (sequence !== this._chartSequence) return;
+          const details = payload.runs || [];
           this.chartRuns = details;
           if (this.fullscreenMetric && !this.metrics().includes(this.fullscreenMetric)) this.closeFullscreen();
           if (this.detailRun) {
@@ -204,26 +275,21 @@
 
           const nextHistories = {};
           const nextRevisions = {};
-          const pending = [];
           for (const run of details) {
+            const returned = payload.histories?.[run.id] || {};
             for (const metric of run.metrics || []) {
               const key = historyKey(run.id, metric);
-              if (this.historyRevisions[key] === run.revision && this.histories[key]) {
+              const history = returned[metric];
+              if (history) {
+                nextHistories[key] = history;
+                nextRevisions[key] = run.revision;
+              } else if (this.histories[key] && this.historyRevisions[key] === run.revision) {
                 nextHistories[key] = this.histories[key];
                 nextRevisions[key] = run.revision;
-                continue;
+              } else {
+                throw new Error(`Server omitted history for ${run.name} / ${metric}`);
               }
-              pending.push((async () => {
-                const history = await this.request(`/history?run=${encodeURIComponent(run.id)}&metric=${encodeURIComponent(metric)}&max_points=1000`);
-                return { key, revision: run.revision, history };
-              })());
             }
-          }
-          const loaded = await Promise.all(pending);
-          if (sequence !== this._chartSequence) return;
-          for (const item of loaded) {
-            nextHistories[item.key] = item.history;
-            nextRevisions[item.key] = item.revision;
           }
           this.histories = nextHistories;
           this.historyRevisions = nextRevisions;
@@ -234,7 +300,39 @@
       },
 
       metrics() {
-        return [...new Set(this.chartRuns.flatMap(run => run.metrics || []))].sort((a, b) => a.localeCompare(b));
+        const available = [...new Set(this.chartRuns.flatMap(run => run.metrics || []))];
+        const ordered = this.metricOrder.filter(metric => available.includes(metric));
+        const included = new Set(ordered);
+        const remainder = available.filter(metric => !included.has(metric)).sort((a, b) => a.localeCompare(b));
+        return [...ordered, ...remainder];
+      },
+
+      startMetricDrag(event, metric) {
+        this.draggedMetric = metric;
+        event.dataTransfer.effectAllowed = 'move';
+        event.dataTransfer.setData('text/plain', metric);
+      },
+
+      endMetricDrag() { this.draggedMetric = null; },
+
+      dropMetric(target) {
+        const dragged = this.draggedMetric;
+        if (!dragged) return;
+        const order = this.metrics().filter(metric => metric !== dragged);
+        const index = target ? order.indexOf(target) : order.length;
+        order.splice(index < 0 ? order.length : index, 0, dragged);
+        this.metricOrder = order;
+        this.draggedMetric = null;
+      },
+
+      moveMetricBy(metric, offset) {
+        const order = this.metrics();
+        const from = order.indexOf(metric);
+        const to = from + offset;
+        if (from < 0 || to < 0 || to >= order.length) return;
+        order.splice(from, 1);
+        order.splice(to, 0, metric);
+        this.metricOrder = order;
       },
 
       visibleMetrics() { return this.metrics().filter(metric => !this.hiddenMetrics.includes(metric)); },
@@ -292,21 +390,26 @@
         return this.seriesForMetric(metric).some(item => this.histories[historyKey(item.run.id, metric)]?.downsampled);
       },
 
+      setSharedZoom(range) {
+        this.sharedZoom = range ? { min: Number(range.min), max: Number(range.max) } : null;
+      },
+
       drawChart(element, metric) {
         const series = this.seriesForMetric(metric);
-        const signature = series.map(item => `${item.run.id}:${item.color}:${this.historyRevisions[historyKey(item.run.id, metric)] || 0}:${item.points.length}`).join('|');
+        const zoom = this.sharedZoom ? `${this.sharedZoom.min}:${this.sharedZoom.max}` : 'full';
+        const signature = `${metric}:${zoom}:` + series.map(item => `${item.run.id}:${item.color}:${this.historyRevisions[historyKey(item.run.id, metric)] || 0}:${item.points.length}`).join('|');
         if (element._wdbSignature === signature) return;
         element._wdbSignature = signature;
-        window.WDBCharts.render(element, series, { label: metric });
+        window.WDBCharts.render(element, series, { label: metric, zoom: this.sharedZoom, onZoom: range => this.setSharedZoom(range) });
       },
 
       seriesColor(index) { return COLORS[((index % COLORS.length) + COLORS.length) % COLORS.length]; },
 
       async openRunDetails(id) {
         this.closeFullscreen();
+        this.closeDrawer();
         const sequence = ++this._detailSequence;
-        this.drawerOpen = true;
-        this.drawerTab = 'run';
+        this.runDetailsOpen = true;
         this.detailLoading = true;
         this.detailRun = null;
         try {
@@ -320,19 +423,19 @@
         }
       },
 
-      openChartSettings() {
-        this.closeFullscreen();
+      closeRunDetails() {
         this._detailSequence += 1;
-        this.drawerTab = 'charts';
-        this.drawerOpen = true;
+        this.runDetailsOpen = false;
         this.detailLoading = false;
       },
 
-      closeDrawer() {
-        this._detailSequence += 1;
-        this.drawerOpen = false;
-        this.detailLoading = false;
+      openChartSettings() {
+        this.closeFullscreen();
+        this.closeRunDetails();
+        this.drawerOpen = true;
       },
+
+      closeDrawer() { this.drawerOpen = false; },
 
       projects() { return [...new Set(this.runs.map(run => run.project))].sort((a, b) => a.localeCompare(b)); },
 
@@ -398,6 +501,7 @@
         this.sidebarOpen = false;
         Alpine.store('tracker').closeFullscreen();
         Alpine.store('tracker').closeDrawer();
+        Alpine.store('tracker').closeRunDetails();
       },
       searchShortcut(event) {
         const target = event.target;

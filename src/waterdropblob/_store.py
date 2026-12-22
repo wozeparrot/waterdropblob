@@ -1,12 +1,14 @@
 """SQLite persistence for local and hosted Waterdropblob runs."""
 from __future__ import annotations
 
+import copy
 import json
 import os
 import sqlite3
 import threading
 import time
 from pathlib import Path
+from collections import OrderedDict
 from typing import Any
 
 Json = dict[str, Any]
@@ -80,6 +82,7 @@ class Store:
     descriptor = os.open(self.path, os.O_CREAT | os.O_APPEND, 0o600)
     os.close(descriptor)
     self._lock = threading.RLock()
+    self._history_cache: OrderedDict[tuple[str, str, int, int], Json] = OrderedDict()
     self._connection = sqlite3.connect(self.path, timeout=5.0, check_same_thread=False)
     try:
       self._connection.row_factory = sqlite3.Row
@@ -271,6 +274,9 @@ class Store:
           (revision, updated_at, last_step, run_id),
         )
         self._connection.commit()
+        for key in tuple(self._history_cache):
+          if key[0] == run_id:
+            del self._history_cache[key]
       except BaseException:
         self._connection.rollback()
         raise
@@ -278,13 +284,21 @@ class Store:
   def history(self, run_id: str, metric: str, max_points: int = 1000) -> Json:
     _validate_integer(max_points, "max_points must be a positive integer")
     with self._lock:
-      self._run_row(run_id)
+      run = self._connection.execute("SELECT revision FROM runs WHERE id = ?", (run_id,)).fetchone()
+      if run is None:
+        raise KeyError(f"unknown run {run_id!r}")
+      key = (run_id, metric, int(run["revision"]), max_points)
+      cached = self._history_cache.get(key)
+      if cached is not None:
+        self._history_cache.move_to_end(key)
+        return copy.deepcopy(cached)
+
       total = int(
         self._connection.execute("SELECT COUNT(*) FROM metrics WHERE run_id = ? AND name = ?", (run_id, metric)).fetchone()[0]
       )
       if total == 0:
-        return {"run_id": run_id, "metric": metric, "points": [], "total": 0, "downsampled": False}
-      if total <= max_points:
+        rows = []
+      elif total <= max_points:
         rows = self._connection.execute(
           "SELECT step, value, logged_at, revision FROM metrics WHERE run_id = ? AND name = ? ORDER BY step",
           (run_id, metric),
@@ -323,13 +337,33 @@ class Store:
         {"step": row["step"], "value": row["value"], "logged_at": row["logged_at"], "revision": row["revision"]}
         for row in rows
       ]
-      return {
+      result = {
         "run_id": run_id,
         "metric": metric,
         "points": points,
         "total": total,
         "downsampled": total > max_points,
       }
+      self._history_cache[key] = copy.deepcopy(result)
+      self._history_cache.move_to_end(key)
+      while len(self._history_cache) > 32:
+        self._history_cache.popitem(last=False)
+      return result
+
+  def chart_data(self, run_ids: list[str], max_points: int = 1000, known_revisions: dict[str, int] | None = None) -> Json:
+    """Return run details and only histories the client has not already cached."""
+    _validate_integer(max_points, "max_points must be a positive integer")
+    known = known_revisions or {}
+    with self._lock:
+      runs = [self.get_run(run_id) for run_id in run_ids]
+      histories: dict[str, dict[str, Json]] = {}
+      for run in runs:
+        run_id = str(run["id"])
+        if known.get(run_id) == int(run["revision"]):
+          continue
+        for metric in run["metrics"]:
+          histories.setdefault(run_id, {})[metric] = self.history(run_id, metric, max_points=max_points)
+      return {"runs": runs, "histories": histories}
 
   def export_batch(self, run_id: str, after_revision: int = 0, limit: int = 1000) -> Json:
     _validate_integer(after_revision, "after_revision must be a non-negative integer", minimum=0)

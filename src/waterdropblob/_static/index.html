@@ -13,7 +13,7 @@
   <script defer src="/static/app.js"></script>
   <script defer src="/static/vendor/alpine.js"></script>
 </head>
-<body x-data="dashboard" x-init="$store.tracker.start()" :class="{ 'has-fullscreen': $store.tracker.fullscreenMetric }" @keydown.window="searchShortcut($event)" @keydown.escape.window="closeOverlays()">
+<body x-data="dashboard" x-init="$store.tracker.start()" :class="{ 'has-fullscreen': $store.tracker.fullscreenMetric || $store.tracker.runDetailsOpen }" @keydown.window="searchShortcut($event)" @keydown.escape.window="closeOverlays()">
   <svg class="svg-sprite" aria-hidden="true" width="0" height="0">
     <defs>
       <symbol id="icon-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
@@ -149,33 +149,39 @@ wandb.finish()</pre></section></template>
 
     <button class="fullscreen-backdrop" type="button" aria-label="Exit fullscreen chart" x-show="$store.tracker.fullscreenMetric" @click="$store.tracker.closeFullscreen()"></button>
     <button class="drawer-backdrop" type="button" aria-label="Close side panel" x-show="$store.tracker.drawerOpen" @click="$store.tracker.closeDrawer()"></button>
-    <aside class="right-drawer" x-show="$store.tracker.drawerOpen" role="dialog" aria-modal="true" aria-label="Run and chart settings">
-      <header class="drawer-header"><div><p class="eyebrow">Inspector</p><strong x-text="$store.tracker.drawerTab === 'run' ? 'Run details' : 'Chart settings'"></strong></div><button class="icon-button" type="button" @click="$store.tracker.closeDrawer()" aria-label="Close side panel"><svg class="icon"><use href="#icon-close"/></svg></button></header>
-      <div class="drawer-tabs" role="tablist" aria-label="Side panel">
-        <button type="button" role="tab" @click="$store.tracker.drawerTab = 'run'" :aria-selected="$store.tracker.drawerTab === 'run'" :disabled="!$store.tracker.detailRun && !$store.tracker.detailLoading">Run details</button>
-        <button type="button" role="tab" @click="$store.tracker.drawerTab = 'charts'" :aria-selected="$store.tracker.drawerTab === 'charts'">Chart toggles</button>
-      </div>
-
-      <div class="drawer-body" x-show="$store.tracker.drawerTab === 'charts'">
-        <section class="drawer-section layout-settings"><div class="drawer-section-heading"><h2>Chart layout</h2><output x-text="$store.tracker.chartsPerRow + ' per row'"></output></div><input class="drawer-row-slider" type="range" min="1" max="8" step="1" x-model.number="$store.tracker.chartsPerRow" aria-label="Maximum charts per row"><div class="slider-ticks" aria-hidden="true"><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span><span>6</span><span>7</span><span>8</span></div><p class="drawer-help">Four columns on wide screens by default. The layout narrows automatically to fit, and mobile uses one. Use fullscreen for a closer look.</p></section>
-        <section class="drawer-section"><div class="drawer-section-heading"><h2>Visible metrics</h2><span x-text="$store.tracker.visibleMetrics().length + ' / ' + $store.tracker.metrics().length"></span></div><div class="selection-actions metric-actions"><button type="button" @click="$store.tracker.showAllMetrics()">Show all</button><button type="button" @click="$store.tracker.hideAllMetrics()" :disabled="!$store.tracker.metrics().length">Hide all</button></div><p class="drawer-help">Every metric is enabled by default. Curves from all selected runs share the same charts.</p></section>
-        <div class="metric-toggle-list">
-          <template x-for="metric in $store.tracker.metrics()" :key="metric"><button type="button" @click="$store.tracker.toggleMetric(metric)" :aria-pressed="!$store.tracker.metricHidden(metric)"><span class="toggle-check"><svg class="icon"><use href="#icon-check"/></svg></span><span x-text="metric"></span><small x-text="$store.tracker.seriesForMetric(metric).length + ' series'"></small></button></template>
+    <aside class="right-drawer" x-show="$store.tracker.drawerOpen" role="dialog" aria-modal="true" aria-label="Chart settings">
+      <header class="drawer-header"><div><p class="eyebrow">Workspace</p><strong>Chart settings</strong></div><button class="icon-button" type="button" @click="$store.tracker.closeDrawer()" aria-label="Close chart settings"><svg class="icon"><use href="#icon-close"/></svg></button></header>
+      <div class="drawer-body">
+        <section class="drawer-section layout-settings"><div class="drawer-section-heading"><h2>Chart layout</h2><output x-text="$store.tracker.chartsPerRow + ' per row'"></output></div><input class="drawer-row-slider" type="range" min="1" max="8" step="1" x-model.number="$store.tracker.chartsPerRow" aria-label="Maximum charts per row"><div class="slider-ticks" aria-hidden="true"><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span><span>6</span><span>7</span><span>8</span></div></section>
+        <section class="drawer-section"><div class="drawer-section-heading"><h2>Visible metrics</h2><span x-text="$store.tracker.visibleMetrics().length + ' / ' + $store.tracker.metrics().length"></span></div><div class="selection-actions metric-actions"><button type="button" @click="$store.tracker.showAllMetrics()">Show all</button><button type="button" @click="$store.tracker.hideAllMetrics()" :disabled="!$store.tracker.metrics().length">Hide all</button></div></section>
+        <div class="metric-toggle-list" @dragover.prevent>
+          <template x-for="metric in $store.tracker.metrics()" :key="metric">
+            <div class="metric-toggle-row" :class="{ 'is-dragging': $store.tracker.draggedMetric === metric }" @dragover.prevent @drop.stop.prevent="$store.tracker.dropMetric(metric)">
+              <span class="metric-drag-handle" draggable="true" role="button" tabindex="0" aria-label="Reorder metric" @dragstart="$store.tracker.startMetricDrag($event, metric)" @dragend="$store.tracker.endMetricDrag()" @keydown.up.prevent="$store.tracker.moveMetricBy(metric, -1)" @keydown.down.prevent="$store.tracker.moveMetricBy(metric, 1)">⠿</span>
+              <button class="metric-toggle-button" type="button" @click="$store.tracker.toggleMetric(metric)" :aria-pressed="!$store.tracker.metricHidden(metric)"><span class="toggle-check"><svg class="icon"><use href="#icon-check"/></svg></span><span x-text="metric"></span><small x-text="$store.tracker.seriesForMetric(metric).length + ' series'"></small></button>
+            </div>
+          </template>
+          <div class="metric-drop-end" x-show="$store.tracker.draggedMetric" @dragover.prevent @drop.stop.prevent="$store.tracker.dropMetric(null)" aria-hidden="true"></div>
           <template x-if="!$store.tracker.metrics().length"><div class="drawer-empty">Select one or more runs with logged metrics.</div></template>
         </div>
         <section class="drawer-section database-section"><h2>Local database</h2><p x-text="$store.tracker.database" :title="$store.tracker.database"></p></section>
       </div>
+    </aside>
 
-      <div class="drawer-body" x-show="$store.tracker.drawerTab === 'run'">
+    <aside class="run-details-fullscreen" x-show="$store.tracker.runDetailsOpen" role="dialog" aria-modal="true" aria-label="Run details">
+      <header class="run-details-topbar"><div><p class="eyebrow">Run inspector</p><strong>Run details</strong></div><button class="icon-button" type="button" @click="$store.tracker.closeRunDetails()" aria-label="Close run details"><svg class="icon"><use href="#icon-close"/></svg></button></header>
+      <div class="run-details-scroll">
         <template x-if="$store.tracker.detailLoading"><div class="drawer-loading">[ loading run ]</div></template>
-        <template x-if="!$store.tracker.detailLoading && !$store.tracker.detailRun"><div class="drawer-empty">Click a run name in the left sidebar to inspect it.</div></template>
+        <template x-if="!$store.tracker.detailLoading && !$store.tracker.detailRun"><div class="drawer-empty">Select a run to inspect.</div></template>
         <template x-if="!$store.tracker.detailLoading && $store.tracker.detailRun">
-          <div>
-            <section class="drawer-section inspected-heading"><p class="eyebrow" x-text="$store.tracker.runPath($store.tracker.detailRun)"></p><div class="title-line"><h2 x-text="$store.tracker.detailRun.name"></h2><span class="status-badge" :class="'status-' + $store.tracker.detailRun.status" x-text="$store.tracker.detailRun.status"></span></div><p class="run-id" x-text="$store.tracker.detailRun.id"></p></section>
-            <section class="drawer-section run-facts"><dl><div><dt>Last step</dt><dd x-text="$store.tracker.detailRun.last_step"></dd></div><div><dt>Samples</dt><dd x-text="$store.tracker.detailRun.sample_count"></dd></div><div><dt>Duration</dt><dd x-text="$store.tracker.duration($store.tracker.detailRun)"></dd></div><div><dt>Revision</dt><dd x-text="$store.tracker.detailRun.revision"></dd></div></dl></section>
-            <section class="drawer-section"><div class="drawer-section-heading"><h2>Latest values</h2><span x-text="$store.tracker.detailRun.metrics.length"></span></div><div class="latest-values"><template x-for="metric in $store.tracker.detailRun.metrics" :key="metric"><div><span x-text="metric"></span><strong x-text="$store.tracker.formatNumber($store.tracker.detailRun.latest[metric]?.value)"></strong><small x-text="'step ' + $store.tracker.detailRun.latest[metric]?.step"></small></div></template></div></section>
-            <section class="drawer-section"><h2>Configuration</h2><pre class="config-json" x-text="$store.tracker.formatJSON($store.tracker.detailRun.config)"></pre></section>
-            <section class="drawer-section"><h2>Metadata</h2><dl class="metadata"><div><dt>Created</dt><dd x-text="$store.tracker.fullTime($store.tracker.detailRun.created_at)"></dd></div><div><dt>Finished</dt><dd x-text="$store.tracker.detailRun.finished_at ? $store.tracker.fullTime($store.tracker.detailRun.finished_at) : '—'"></dd></div><div><dt>Tags</dt><dd><span class="tags" x-show="$store.tracker.detailRun.tags.length"><template x-for="tag in $store.tracker.detailRun.tags" :key="tag"><span x-text="tag"></span></template></span><span x-show="!$store.tracker.detailRun.tags.length">—</span></dd></div></dl><div class="notes"><h3>Notes</h3><p x-text="$store.tracker.detailRun.notes || 'No notes for this run.'"></p></div></section>
+          <div class="run-details-content">
+            <section class="run-details-title"><div><p class="eyebrow" x-text="$store.tracker.runPath($store.tracker.detailRun)"></p><h1 x-text="$store.tracker.detailRun.name"></h1><p class="run-id" x-text="$store.tracker.detailRun.id"></p></div><span class="status-badge" :class="'status-' + $store.tracker.detailRun.status" x-text="$store.tracker.detailRun.status"></span></section>
+            <section class="drawer-section run-facts run-details-facts"><dl><div><dt>Last step</dt><dd x-text="$store.tracker.detailRun.last_step"></dd></div><div><dt>Samples</dt><dd x-text="$store.tracker.detailRun.sample_count"></dd></div><div><dt>Duration</dt><dd x-text="$store.tracker.duration($store.tracker.detailRun)"></dd></div><div><dt>Revision</dt><dd x-text="$store.tracker.detailRun.revision"></dd></div></dl></section>
+            <div class="run-details-grid">
+              <section class="drawer-section detail-card"><div class="drawer-section-heading"><h2>Latest values</h2><span x-text="$store.tracker.detailRun.metrics.length"></span></div><div class="latest-values"><template x-for="metric in $store.tracker.detailRun.metrics" :key="metric"><div><span x-text="metric"></span><strong x-text="$store.tracker.formatNumber($store.tracker.detailRun.latest[metric]?.value)"></strong><small x-text="'step ' + $store.tracker.detailRun.latest[metric]?.step"></small></div></template></div></section>
+              <section class="drawer-section detail-card"><h2>Configuration</h2><pre class="config-json" x-text="$store.tracker.formatJSON($store.tracker.detailRun.config)"></pre></section>
+              <section class="drawer-section detail-card"><h2>Metadata</h2><dl class="metadata"><div><dt>Created</dt><dd x-text="$store.tracker.fullTime($store.tracker.detailRun.created_at)"></dd></div><div><dt>Finished</dt><dd x-text="$store.tracker.detailRun.finished_at ? $store.tracker.fullTime($store.tracker.detailRun.finished_at) : '—'"></dd></div><div><dt>Tags</dt><dd><span class="tags" x-show="$store.tracker.detailRun.tags.length"><template x-for="tag in $store.tracker.detailRun.tags" :key="tag"><span x-text="tag"></span></template></span><span x-show="!$store.tracker.detailRun.tags.length">—</span></dd></div></dl><div class="notes"><h3>Notes</h3><p x-text="$store.tracker.detailRun.notes || 'No notes for this run.'"></p></div></section>
+            </div>
           </div>
         </template>
       </div>
