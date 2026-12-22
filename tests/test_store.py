@@ -203,6 +203,8 @@ class StoreTest(unittest.TestCase):
     self.assertEqual([run["id"] for run in payload["runs"]], [self.run_id, other_id])
     self.assertEqual(payload["histories"][self.run_id]["loss"]["total"], 2)
     self.assertEqual(payload["histories"][other_id]["loss"]["total"], 1)
+    subset = self.store.chart_data([self.run_id], metrics=["loss"])
+    self.assertEqual(set(subset["histories"][self.run_id]), {"loss"})
     revisions = {run["id"]: run["revision"] for run in payload["runs"]}
     cached = self.store.chart_data([self.run_id, other_id], known_revisions=revisions)
     self.assertEqual(cached["histories"], {})

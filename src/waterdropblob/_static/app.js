@@ -6,6 +6,7 @@
   const historyKey = (runId, metric) => JSON.stringify([runId, metric]);
   const PREFERENCES_KEY = 'waterdropblob.charts.v1';
   const BACKGROUND_REFRESH_MS = 1000;
+  const NEW_RUN_METRIC_CHUNK = 12;
 
   document.addEventListener('alpine:init', () => {
     Alpine.store('tracker', {
@@ -237,23 +238,42 @@
         this._chartQueued = false;
         this.chartLoading = false;
         try {
-          const payload = await this.request(`/charts?runs=${encodeURIComponent(ids.join(','))}&known=%7B%7D&max_points=1000`);
-          if (sequence !== this._chartSequence) return;
-          this.mergeChartPayload(payload);
-          this.error = '';
+          await Promise.all(ids.map(id => this.loadNewRun(id, sequence)));
+          if (sequence === this._chartSequence) this.error = '';
         } catch (error) {
           if (sequence === this._chartSequence) this.error = error.message || String(error);
         }
       },
 
-      mergeChartPayload(payload) {
+      async loadNewRun(id, sequence) {
+        let detail = this.runDetailsCache[id];
+        if (!detail) {
+          detail = await this.request(`/run?id=${encodeURIComponent(id)}`);
+          if (sequence !== this._chartSequence) return;
+          this.runDetailsCache[id] = detail;
+          this.pruneSelectionCharts();
+        }
+        const chunks = [];
+        for (let start = 0; start < detail.metrics.length; start += NEW_RUN_METRIC_CHUNK) {
+          chunks.push(detail.metrics.slice(start, start + NEW_RUN_METRIC_CHUNK));
+        }
+        await Promise.all(chunks.map(async metrics => {
+          const selected = metrics.map(metric => `metric=${encodeURIComponent(metric)}`).join('&');
+          const payload = await this.request(`/charts?runs=${encodeURIComponent(id)}&known=%7B%7D&max_points=1000&${selected}`);
+          if (sequence !== this._chartSequence) return;
+          this.mergeChartPayload(payload, true);
+        }));
+      },
+
+      mergeChartPayload(payload, partial = false) {
         const details = payload.runs || [];
         const histories = { ...this.histories };
         const revisions = { ...this.historyRevisions };
         for (const run of details) {
           this.runDetailsCache[run.id] = run;
           const returned = payload.histories?.[run.id] || {};
-          for (const metric of run.metrics || []) {
+          const metrics = partial ? Object.keys(returned) : (run.metrics || []);
+          for (const metric of metrics) {
             const key = historyKey(run.id, metric);
             const history = returned[metric];
             if (history) {

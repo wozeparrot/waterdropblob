@@ -279,7 +279,14 @@ def make_handler(static_dir: Path) -> type[BaseHTTPRequestHandler]:
           self._json({"error": "runs/max_points/known are invalid"}, 400)
           return
         try:
-          self._json(self.app.observer.store.chart_data(run_ids, max_points=max_points, known_revisions=known))
+          self._json(
+            self.app.observer.store.chart_data(
+              run_ids,
+              max_points=max_points,
+              known_revisions=known,
+              metrics=query.get("metric", []) or None,
+            )
+          )
         except KeyError:
           self._json({"error": "unknown run"}, 404)
         return

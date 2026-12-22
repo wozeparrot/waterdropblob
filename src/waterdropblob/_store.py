@@ -309,29 +309,30 @@ class Store:
           (run_id, metric),
         ).fetchall()
       else:
-        # Number rows once, then take a bounded stride sample. Joining a recursive
-        # index list against windowed rows repeatedly evaluates the window query
-        # and becomes quadratic even for a few thousand points.
-        stride = (total + max_points - 1) // max_points
-        rows = self._connection.execute(
-          """
-          WITH numbered AS (
-            SELECT step, value, logged_at, revision,
-              ROW_NUMBER() OVER (ORDER BY step) AS row_number
-            FROM metrics WHERE run_id = ? AND name = ?
-          )
-          SELECT step, value, logged_at, revision FROM numbered
-          WHERE row_number < ? AND (row_number - 1) % ? = 0
-          ORDER BY row_number
-          LIMIT ?
-          """,
-          (run_id, metric, total, stride, max_points - 1),
-        ).fetchall()
+        # Sample directly through the (run_id, name, step) index. Avoid a
+        # window-function sort over the entire metric just to discard most rows.
+        first = self._connection.execute(
+          "SELECT step, value, logged_at, revision FROM metrics WHERE run_id = ? AND name = ? ORDER BY step LIMIT 1",
+          (run_id, metric),
+        ).fetchone()
         latest = self._connection.execute(
           "SELECT step, value, logged_at, revision FROM metrics WHERE run_id = ? AND name = ? ORDER BY step DESC LIMIT 1",
           (run_id, metric),
         ).fetchone()
-        assert latest is not None  # total > max_points > 1.
+        assert first is not None and latest is not None  # total > max_points > 1.
+        stride = max(1, (latest["step"] - first["step"] + max_points) // max_points)
+        rows = [first]
+        rows.extend(
+          self._connection.execute(
+            """
+            SELECT step, value, logged_at, revision FROM metrics
+            WHERE run_id = ? AND name = ? AND step > ? AND step < ?
+              AND (step - ?) % ? = 0
+            ORDER BY step LIMIT ?
+            """,
+            (run_id, metric, first["step"], latest["step"], first["step"], stride, max_points - 2),
+          ).fetchall()
+        )
         rows.append(latest)
       points = [
         {"step": row["step"], "value": row["value"], "logged_at": row["logged_at"], "revision": row["revision"]}
@@ -350,10 +351,17 @@ class Store:
         self._history_cache.popitem(last=False)
       return result
 
-  def chart_data(self, run_ids: list[str], max_points: int = 1000, known_revisions: dict[str, int] | None = None) -> Json:
+  def chart_data(
+    self,
+    run_ids: list[str],
+    max_points: int = 1000,
+    known_revisions: dict[str, int] | None = None,
+    metrics: list[str] | None = None,
+  ) -> Json:
     """Return run details and only histories the client has not already cached."""
     _validate_integer(max_points, "max_points must be a positive integer")
     known = known_revisions or {}
+    selected_metrics = set(metrics or [])
     with self._lock:
       runs = [self.get_run(run_id) for run_id in run_ids]
       histories: dict[str, dict[str, Json]] = {}
@@ -362,6 +370,8 @@ class Store:
         if known.get(run_id) == int(run["revision"]):
           continue
         for metric in run["metrics"]:
+          if selected_metrics and metric not in selected_metrics:
+            continue
           histories.setdefault(run_id, {})[metric] = self.history(run_id, metric, max_points=max_points)
       return {"runs": runs, "histories": histories}
 
