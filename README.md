@@ -71,9 +71,10 @@ SQLite WAL mode permits the dashboard to observe active runs. Use SQLite's backu
 
 The vendored Alpine.js application provides:
 
-- Project and group filters, full-text run search, and status filtering.
-- Live run metadata, configuration, notes, latest values, and metric history.
-- Individual metric charts and multi-run comparisons.
+- Project and group filters, full-text run search, status filtering, and filtered select-all/select-none controls.
+- One unified chart workspace: every selected run contributes curves to every applicable metric chart, with all metrics visible by default.
+- Full-width, viewport-sized charts with drag-to-zoom on the x axis, y-axis refitting, and double-click/button reset.
+- A right-hand inspector for run configuration, notes, latest values, and metric visibility toggles.
 - Responsive navigation, reconnecting/offline states, and accessible empty/error states.
 - A local DarkQuark theme with no CDN assets, JavaScript build, or Python web framework.
 

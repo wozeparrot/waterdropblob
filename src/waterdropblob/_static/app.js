@@ -3,20 +3,21 @@
 
   const COLORS = window.WDBCharts.palette;
   const api = path => `/api/v1${path}`;
+  const historyKey = (runId, metric) => JSON.stringify([runId, metric]);
 
   document.addEventListener('alpine:init', () => {
     Alpine.store('tracker', {
       runs: [],
-      activeRun: null,
-      selectedId: null,
-      selectedMetrics: [],
+      selectedIds: [],
+      chartRuns: [],
       histories: {},
-      mode: 'run',
-      compareIds: [],
-      compareRuns: [],
-      compareMetric: '',
-      compareHistories: {},
-      compareLoading: false,
+      historyRevisions: {},
+      hiddenMetrics: [],
+      detailRun: null,
+      drawerOpen: false,
+      drawerTab: 'charts',
+      chartLoading: false,
+      detailLoading: false,
       query: '',
       projectFilter: '*',
       groupFilter: '*',
@@ -24,7 +25,6 @@
       revision: 0,
       database: '',
       loading: true,
-      detailLoading: false,
       refreshing: false,
       connected: false,
       offline: !navigator.onLine,
@@ -34,13 +34,10 @@
       _started: false,
       _events: null,
       _snapshotSequence: 0,
+      _chartSequence: 0,
       _detailSequence: 0,
-      _compareSequence: 0,
       _noticeSequence: 0,
-
-      get activeSummary() {
-        return this.runs.find(run => run.id === this.selectedId) || null;
-      },
+      _selectionInitialized: false,
 
       async request(path) {
         const response = await fetch(api(path), { headers: { Accept: 'application/json' }, cache: 'no-store' });
@@ -66,11 +63,18 @@
       async refresh() {
         if (this.refreshing) return;
         this.refreshing = true;
-        try {
-          await this.refreshSnapshot(false);
-        } finally {
-          this.refreshing = false;
+        try { await this.refreshSnapshot(false); }
+        finally { this.refreshing = false; }
+      },
+
+      reconcileSelection(hadRuns) {
+        const present = new Set(this.runs.map(run => run.id));
+        this.selectedIds = this.selectedIds.filter(id => present.has(id));
+        const firstLiveRuns = !hadRuns && this.runs.length > 0;
+        if ((!this._selectionInitialized || firstLiveRuns) && !this.selectedIds.length && this.runs.length) {
+          this.selectedIds = [this.runs[0].id];
         }
+        this._selectionInitialized = true;
       },
 
       async refreshSnapshot(background = false) {
@@ -79,20 +83,13 @@
         try {
           const snapshot = await this.request('/snapshot');
           if (sequence !== this._snapshotSequence) return;
+          const hadRuns = this.runs.length > 0;
           this.revision = Number(snapshot.revision || 0);
           this.database = snapshot.database || '';
           this.runs = Array.isArray(snapshot.runs) ? snapshot.runs : [];
+          this.reconcileSelection(hadRuns);
           this.error = '';
-          this.compareIds = this.compareIds.filter(id => this.runs.some(run => run.id === id));
-          if (!this.selectedId || !this.runs.some(run => run.id === this.selectedId)) {
-            this.selectedId = this.runs[0]?.id || null;
-            this.activeRun = null;
-          }
-          if (this.mode === 'compare') {
-            if (this.compareIds.length >= 2) await this.loadComparison(background);
-          } else if (this.selectedId) {
-            await this.loadRun(this.selectedId, background);
-          }
+          await this.loadSelectedRuns(background);
         } catch (error) {
           if (sequence === this._snapshotSequence) this.error = error.message || String(error);
         } finally {
@@ -102,19 +99,12 @@
 
       applyLiveRuns(data) {
         if (!data || !Array.isArray(data.runs)) return;
+        const hadRuns = this.runs.length > 0;
         this.revision = Number(data.revision || this.revision);
         this.runs = data.runs;
+        this.reconcileSelection(hadRuns);
         this.error = '';
-        this.compareIds = this.compareIds.filter(id => this.runs.some(run => run.id === id));
-        if (!this.selectedId || !this.runs.some(run => run.id === this.selectedId)) {
-          this.selectedId = this.runs[0]?.id || null;
-          this.activeRun = null;
-        }
-        if (this.mode === 'compare') {
-          if (this.compareIds.length >= 2) this.loadComparison(true);
-        } else if (this.selectedId) {
-          this.loadRun(this.selectedId, true);
-        }
+        this.loadSelectedRuns(true);
       },
 
       connectEvents() {
@@ -131,175 +121,159 @@
         events.addEventListener('reset', () => this.refreshSnapshot(true));
       },
 
-      async selectRun(id) {
-        if (!id) return;
-        this.mode = 'run';
-        await this.loadRun(id, false);
+      isSelected(id) { return this.selectedIds.includes(id); },
+
+      toggleRun(id) {
+        this.selectedIds = this.isSelected(id)
+          ? this.selectedIds.filter(value => value !== id)
+          : [...this.selectedIds, id];
+        this.loadSelectedRuns(false);
       },
 
-      async showRun() {
-        this.mode = 'run';
-        const id = this.selectedId || this.runs[0]?.id;
-        if (id && (!this.activeRun || this.activeRun.id !== id)) await this.loadRun(id, false);
+      selectAllRuns() {
+        this.selectedIds = [...new Set([...this.selectedIds, ...this.filteredRuns().map(run => run.id)])];
+        this.loadSelectedRuns(false);
       },
 
-      async loadRun(id, background = false) {
-        const sequence = ++this._detailSequence;
-        const hadRun = this.activeRun?.id === id;
-        const changed = this.selectedId !== id || !this.activeRun;
-        this.selectedId = id;
-        this.mode = 'run';
-        if (!background) this.detailLoading = true;
-        if (changed && !background) {
-          this.activeRun = null;
+      selectNone() {
+        this.selectedIds = [];
+        this.loadSelectedRuns(false);
+      },
+
+      async loadSelectedRuns(background = false) {
+        const sequence = ++this._chartSequence;
+        if (!background) this.chartLoading = true;
+        if (!this.selectedIds.length) {
+          this.chartRuns = [];
           this.histories = {};
-          this.selectedMetrics = [];
+          this.historyRevisions = {};
+          this.chartLoading = false;
+          return;
         }
         try {
-          const run = await this.request(`/run?id=${encodeURIComponent(id)}`);
-          if (sequence !== this._detailSequence || this.selectedId !== id) return;
-          const previousMetrics = this.selectedMetrics.filter(metric => run.metrics.includes(metric));
-          this.activeRun = run;
-          this.selectedMetrics = hadRun ? previousMetrics : run.metrics.slice(0, 6);
+          const ids = [...this.selectedIds];
+          const details = await Promise.all(ids.map(id => this.request(`/run?id=${encodeURIComponent(id)}`)));
+          if (sequence !== this._chartSequence) return;
+          this.chartRuns = details;
+          if (this.detailRun) {
+            const refreshed = details.find(run => run.id === this.detailRun.id);
+            if (refreshed) this.detailRun = refreshed;
+          }
+
+          const nextHistories = {};
+          const nextRevisions = {};
+          const pending = [];
+          for (const run of details) {
+            for (const metric of run.metrics || []) {
+              const key = historyKey(run.id, metric);
+              if (this.historyRevisions[key] === run.revision && this.histories[key]) {
+                nextHistories[key] = this.histories[key];
+                nextRevisions[key] = run.revision;
+                continue;
+              }
+              pending.push((async () => {
+                const history = await this.request(`/history?run=${encodeURIComponent(run.id)}&metric=${encodeURIComponent(metric)}&max_points=1000`);
+                return { key, revision: run.revision, history };
+              })());
+            }
+          }
+          const loaded = await Promise.all(pending);
+          if (sequence !== this._chartSequence) return;
+          for (const item of loaded) {
+            nextHistories[item.key] = item.history;
+            nextRevisions[item.key] = item.revision;
+          }
+          this.histories = nextHistories;
+          this.historyRevisions = nextRevisions;
           this.error = '';
-          await Promise.all(this.selectedMetrics.map(metric => this.loadHistory(metric, id, sequence)));
         } catch (error) {
-          if (sequence === this._detailSequence) this.error = error.message || String(error);
+          if (sequence === this._chartSequence) this.error = error.message || String(error);
+        } finally {
+          if (sequence === this._chartSequence) this.chartLoading = false;
+        }
+      },
+
+      metrics() {
+        return [...new Set(this.chartRuns.flatMap(run => run.metrics || []))].sort((a, b) => a.localeCompare(b));
+      },
+
+      visibleMetrics() { return this.metrics().filter(metric => !this.hiddenMetrics.includes(metric)); },
+      metricHidden(metric) { return this.hiddenMetrics.includes(metric); },
+
+      toggleMetric(metric) {
+        this.hiddenMetrics = this.metricHidden(metric)
+          ? this.hiddenMetrics.filter(value => value !== metric)
+          : [...this.hiddenMetrics, metric];
+      },
+
+      showAllMetrics() { this.hiddenMetrics = []; },
+      hideAllMetrics() { this.hiddenMetrics = this.metrics(); },
+
+      seriesForMetric(metric) {
+        return this.chartRuns.filter(run => (run.metrics || []).includes(metric)).map(run => ({
+          id: run.id,
+          label: run.name,
+          run,
+          color: this.seriesColor(this.selectedIds.indexOf(run.id)),
+          points: this.histories[historyKey(run.id, metric)]?.points || [],
+        }));
+      },
+
+      historyReady(metric) {
+        const series = this.seriesForMetric(metric);
+        return series.length > 0 && series.every(item => {
+          const key = historyKey(item.run.id, metric);
+          return Boolean(this.histories[key]) && this.historyRevisions[key] === item.run.revision;
+        });
+      },
+
+      totalPoints(metric) {
+        return this.seriesForMetric(metric).reduce((total, item) => total + Number(this.histories[historyKey(item.run.id, metric)]?.total || 0), 0);
+      },
+
+      isDownsampled(metric) {
+        return this.seriesForMetric(metric).some(item => this.histories[historyKey(item.run.id, metric)]?.downsampled);
+      },
+
+      drawChart(element, metric) {
+        const series = this.seriesForMetric(metric);
+        const signature = series.map(item => `${item.run.id}:${item.color}:${this.historyRevisions[historyKey(item.run.id, metric)] || 0}:${item.points.length}`).join('|');
+        if (element._wdbSignature === signature) return;
+        element._wdbSignature = signature;
+        window.WDBCharts.render(element, series, { label: metric });
+      },
+
+      seriesColor(index) { return COLORS[((index % COLORS.length) + COLORS.length) % COLORS.length]; },
+
+      async openRunDetails(id) {
+        const sequence = ++this._detailSequence;
+        this.drawerOpen = true;
+        this.drawerTab = 'run';
+        this.detailLoading = true;
+        this.detailRun = null;
+        try {
+          const run = await this.request(`/run?id=${encodeURIComponent(id)}`);
+          if (sequence !== this._detailSequence) return;
+          this.detailRun = run;
+        } catch (error) {
+          if (sequence === this._detailSequence) this.announce(error.message || String(error));
         } finally {
           if (sequence === this._detailSequence) this.detailLoading = false;
         }
       },
 
-      async loadHistory(metric, runId = this.selectedId, detailSequence = this._detailSequence) {
-        if (!runId || !metric) return;
-        try {
-          const history = await this.request(`/history?run=${encodeURIComponent(runId)}&metric=${encodeURIComponent(metric)}&max_points=1000`);
-          if (runId === this.selectedId && detailSequence === this._detailSequence) this.histories[metric] = history;
-        } catch (error) {
-          if (detailSequence === this._detailSequence) this.error = error.message || String(error);
-        }
+      openChartSettings() {
+        this._detailSequence += 1;
+        this.drawerTab = 'charts';
+        this.drawerOpen = true;
+        this.detailLoading = false;
       },
 
-      toggleMetric(metric) {
-        if (this.selectedMetrics.includes(metric)) {
-          this.selectedMetrics = this.selectedMetrics.filter(value => value !== metric);
-          return;
-        }
-        this.selectedMetrics = [...this.selectedMetrics, metric];
-        this.loadHistory(metric);
+      closeDrawer() {
+        this._detailSequence += 1;
+        this.drawerOpen = false;
+        this.detailLoading = false;
       },
-
-      drawMetric(element, metric) {
-        const history = this.histories[metric];
-        if (!history || !this.activeRun) return;
-        const signature = `${this.activeRun.id}:${this.activeRun.revision}:${metric}:${history.total}:${history.points.length}`;
-        if (element._wdbSignature === signature && element._wdbHistory === history) return;
-        element._wdbSignature = signature;
-        element._wdbHistory = history;
-        window.WDBCharts.render(element, [{ id: this.activeRun.id, label: metric, color: COLORS[0], points: history.points }], {
-          label: `${this.activeRun.name} / ${metric}`,
-          height: 245,
-        });
-      },
-
-      canAddCompare() { return this.compareIds.length < 8; },
-
-      toggleCompare(id) {
-        if (!id) return;
-        if (this.compareIds.includes(id)) {
-          this.compareIds = this.compareIds.filter(value => value !== id);
-          this.compareRuns = this.compareRuns.filter(run => run.id !== id);
-        } else {
-          if (!this.canAddCompare()) {
-            this.announce('Comparisons are limited to 8 runs. Remove a run first.');
-            return;
-          }
-          this.compareIds = [...this.compareIds, id];
-        }
-        if (this.mode === 'compare') {
-          if (this.compareIds.length >= 2) this.loadComparison(false);
-          else this.compareLoading = false;
-        }
-      },
-
-      clearCompare() {
-        this._compareSequence += 1;
-        this.compareIds = [];
-        this.compareRuns = [];
-        this.compareHistories = {};
-        this.compareMetric = '';
-        this.compareLoading = false;
-      },
-
-      compareGroup() {
-        const runs = this.filteredRuns();
-        if (runs.length < 2) {
-          this.announce('The current filters contain fewer than two runs.');
-          return;
-        }
-        if (runs.length > 8) this.announce(`Comparing the 8 most recently updated of ${runs.length} filtered runs.`);
-        this.compareIds = runs.slice(0, 8).map(run => run.id);
-        this.showCompare();
-      },
-
-      async showCompare() {
-        this.mode = 'compare';
-        if (this.compareIds.length < 2) {
-          this.announce('Select at least two runs using the check marks in the sidebar.');
-          return;
-        }
-        await this.loadComparison(false);
-      },
-
-      commonMetrics() {
-        if (!this.compareRuns.length) return [];
-        return this.compareRuns.reduce((common, run) => common.filter(metric => (run.metrics || []).includes(metric)), [...(this.compareRuns[0].metrics || [])]);
-      },
-
-      async loadComparison(background = false) {
-        if (this.compareIds.length < 2) return;
-        const sequence = ++this._compareSequence;
-        if (!background) this.compareLoading = true;
-        try {
-          const details = await Promise.all(this.compareIds.map(id => this.request(`/run?id=${encodeURIComponent(id)}`)));
-          if (sequence !== this._compareSequence) return;
-          this.compareRuns = details;
-          const common = this.commonMetrics();
-          if (!common.includes(this.compareMetric)) this.compareMetric = common[0] || '';
-          if (!this.compareMetric) {
-            this.compareHistories = {};
-            return;
-          }
-          const metric = this.compareMetric;
-          const histories = await Promise.all(details.map(run => this.request(`/history?run=${encodeURIComponent(run.id)}&metric=${encodeURIComponent(metric)}&max_points=1000`)));
-          if (sequence !== this._compareSequence || metric !== this.compareMetric) return;
-          this.compareHistories = Object.fromEntries(details.map((run, index) => [run.id, histories[index]]));
-          this.error = '';
-        } catch (error) {
-          if (sequence === this._compareSequence) this.error = error.message || String(error);
-        } finally {
-          if (sequence === this._compareSequence) this.compareLoading = false;
-        }
-      },
-
-      drawComparison(element) {
-        if (!this.compareMetric || !this.compareRuns.length) return;
-        const histories = this.compareHistories;
-        if (!this.compareRuns.every(run => histories[run.id]?.metric === this.compareMetric)) return;
-        const signature = `${this.compareMetric}:` + this.compareRuns.map(run => `${run.id}:${run.revision}:${histories[run.id]?.points?.length || 0}`).join(':');
-        if (element._wdbSignature === signature && element._wdbHistories === histories) return;
-        element._wdbSignature = signature;
-        element._wdbHistories = histories;
-        const series = this.compareRuns.map((run, index) => ({
-          id: run.id,
-          label: run.name,
-          color: this.seriesColor(index),
-          points: histories[run.id]?.points || [],
-        }));
-        window.WDBCharts.render(element, series, { label: `Comparison of ${this.compareMetric}`, height: 390 });
-      },
-
-      seriesColor(index) { return COLORS[index % COLORS.length]; },
 
       projects() { return [...new Set(this.runs.map(run => run.project))].sort((a, b) => a.localeCompare(b)); },
 
@@ -329,7 +303,6 @@
       runPath(run) { return `${run.project} / ${run.group || 'ungrouped'}`; },
       formatNumber(value) { return window.WDBCharts.format(value); },
       formatJSON(value) { try { return JSON.stringify(value ?? {}, null, 2); } catch { return String(value); } },
-
       isoTime(timestamp) { return timestamp ? new Date(timestamp * 1000).toISOString() : ''; },
       fullTime(timestamp) { return timestamp ? new Date(timestamp * 1000).toLocaleString() : '—'; },
 
@@ -362,6 +335,10 @@
 
     Alpine.data('dashboard', () => ({
       sidebarOpen: false,
+      closeOverlays() {
+        this.sidebarOpen = false;
+        Alpine.store('tracker').closeDrawer();
+      },
       searchShortcut(event) {
         const target = event.target;
         if (event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey && !['INPUT', 'TEXTAREA', 'SELECT'].includes(target?.tagName)) {

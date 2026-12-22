@@ -90,7 +90,7 @@
     }
     const comparison = container.classList.contains('comparison-chart');
     const width = Math.max(280, Math.round(container.clientWidth || state.options.width || 640));
-    const height = state.options.height || (comparison ? 390 : 245);
+    const height = state.options.height || Math.max(180, Math.round(container.clientHeight || (comparison ? 390 : 245)));
     if (state.lastWidth === width && state.lastHeight === height && !state.force) return;
     state.lastWidth = width;
     state.lastHeight = height;
@@ -102,13 +102,18 @@
     const allPoints = series.flatMap(entry => entry.points);
     let xMin = Math.min(...allPoints.map(point => point.step));
     let xMax = Math.max(...allPoints.map(point => point.step));
-    if (xMin === xMax) {
+    if (state.zoom) {
+      xMin = state.zoom.min;
+      xMax = state.zoom.max;
+    } else if (xMin === xMax) {
       const padding = xMin === 0 ? 0.5 : Math.max(Math.abs(xMin) * 0.02, 0.5);
       xMin -= padding;
       xMax += padding;
     }
-    const yMin = Math.min(...allPoints.map(point => point.value));
-    const yMax = Math.max(...allPoints.map(point => point.value));
+    const zoomedPoints = state.zoom ? allPoints.filter(point => point.step >= xMin && point.step <= xMax) : allPoints;
+    const yPoints = zoomedPoints.length ? zoomedPoints : allPoints;
+    const yMin = Math.min(...yPoints.map(point => point.value));
+    const yMax = Math.max(...yPoints.map(point => point.value));
     const domain = scaleDomain(yMin, yMax);
     const x = value => margin.left + ((value - xMin) / (xMax - xMin)) * innerWidth;
     const y = value => margin.top + ((domain.high - value) / (domain.high - domain.low)) * innerHeight;
@@ -138,7 +143,7 @@
     for (let index = 0; index < xTickCount; index += 1) {
       const tick = xMin + ((xMax - xMin) * index) / (xTickCount - 1);
       const px = x(tick);
-      const label = integerSteps && xMax - xMin >= 10 ? format(Math.round(tick)) : format(tick);
+      const label = integerSteps && xMax - xMin >= 2 ? format(Math.round(tick)) : format(tick);
       svg.appendChild(node('line', { x1: px, x2: px, y1: margin.top, y2: height - margin.bottom, class: 'chart-grid' }));
       svg.appendChild(node('text', { x: px, y: height - 12, 'text-anchor': index === 0 ? 'start' : index === xTickCount - 1 ? 'end' : 'middle', class: 'chart-axis' }, label));
     }
@@ -172,16 +177,45 @@
       focus.setAttribute('visibility', 'hidden');
     }
 
-    const overlay = node('rect', { x: margin.left, y: margin.top, width: innerWidth, height: innerHeight, fill: 'transparent', style: 'cursor:crosshair' });
-    overlay.addEventListener('pointermove', event => {
+    const selection = node('rect', { y: margin.top, height: innerHeight, class: 'chart-selection', visibility: 'hidden' });
+    svg.appendChild(selection);
+    const overlay = node('rect', { x: margin.left, y: margin.top, width: innerWidth, height: innerHeight, fill: 'transparent', style: 'cursor:crosshair;touch-action:pan-y' });
+    let dragStart = null;
+
+    function svgX(event) {
       const rect = svg.getBoundingClientRect();
-      const svgX = ((event.clientX - rect.left) / rect.width) * width;
-      const target = xMin + ((svgX - margin.left) / innerWidth) * (xMax - xMin);
+      const raw = ((event.clientX - rect.left) / rect.width) * width;
+      return Math.max(margin.left, Math.min(width - margin.right, raw));
+    }
+
+    function targetAt(px) {
+      return xMin + ((px - margin.left) / innerWidth) * (xMax - xMin);
+    }
+
+    overlay.addEventListener('pointerdown', event => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      hideTooltip();
+      dragStart = svgX(event);
+      selection.setAttribute('x', dragStart);
+      selection.setAttribute('width', 0);
+      selection.setAttribute('visibility', 'visible');
+      try { overlay.setPointerCapture(event.pointerId); } catch { /* Pointer capture is optional. */ }
+    });
+
+    overlay.addEventListener('pointermove', event => {
+      const px = svgX(event);
+      if (dragStart !== null) {
+        selection.setAttribute('x', Math.min(dragStart, px));
+        selection.setAttribute('width', Math.abs(px - dragStart));
+        return;
+      }
+      const target = targetAt(px);
       const hovered = series.map(entry => ({ entry, point: nearest(entry.points, target) }));
       const anchor = hovered.reduce((best, current) => Math.abs(current.point.step - target) < Math.abs(best.point.step - target) ? current : best, hovered[0]);
-      const px = x(anchor.point.step);
-      crosshair.setAttribute('x1', px);
-      crosshair.setAttribute('x2', px);
+      const anchorX = x(anchor.point.step);
+      crosshair.setAttribute('x1', anchorX);
+      crosshair.setAttribute('x2', anchorX);
       crosshair.setAttribute('visibility', 'visible');
       focus.setAttribute('visibility', 'visible');
       hovered.forEach(({ point }, index) => {
@@ -192,11 +226,16 @@
       const heading = document.createElement('strong');
       heading.textContent = `step ${format(anchor.point.step)}`;
       tooltip.appendChild(heading);
-      for (const { entry, point } of hovered) {
+      for (const { entry, point } of hovered.slice(0, 12)) {
         const line = document.createElement('span');
         line.style.color = entry.color;
         line.textContent = `${entry.label}: ${format(point.value)}`;
         tooltip.appendChild(line);
+      }
+      if (hovered.length > 12) {
+        const remainder = document.createElement('span');
+        remainder.textContent = `+ ${hovered.length - 12} more series`;
+        tooltip.appendChild(remainder);
       }
       tooltip.hidden = false;
       const containerRect = container.getBoundingClientRect();
@@ -206,9 +245,42 @@
       tooltip.style.left = `${Math.max(4, Math.min(containerRect.width - tooltipWidth - 4, localX + 12))}px`;
       tooltip.style.top = `${Math.max(4, localY - 18)}px`;
     });
-    overlay.addEventListener('pointerleave', hideTooltip);
+
+    function finishDrag(event, cancelled = false) {
+      if (dragStart === null) return;
+      const start = dragStart;
+      const end = svgX(event);
+      dragStart = null;
+      selection.setAttribute('visibility', 'hidden');
+      try {
+        if (overlay.hasPointerCapture(event.pointerId)) overlay.releasePointerCapture(event.pointerId);
+      } catch { /* The pointer may already have been released. */ }
+      if (!cancelled && Math.abs(end - start) >= 6) {
+        const first = targetAt(start);
+        const second = targetAt(end);
+        state.zoom = { min: Math.min(first, second), max: Math.max(first, second) };
+        state.force = true;
+        draw(container);
+      }
+    }
+
+    overlay.addEventListener('pointerup', event => finishDrag(event));
+    overlay.addEventListener('pointercancel', event => finishDrag(event, true));
+    overlay.addEventListener('pointerleave', () => { if (dragStart === null) hideTooltip(); });
+    overlay.addEventListener('dblclick', event => {
+      event.preventDefault();
+      resetZoom(container);
+    });
     svg.appendChild(overlay);
-    container.replaceChildren(svg, tooltip);
+
+    const resetButton = document.createElement('button');
+    resetButton.type = 'button';
+    resetButton.className = 'chart-reset';
+    resetButton.textContent = 'Reset zoom';
+    resetButton.hidden = !state.zoom;
+    resetButton.addEventListener('click', () => resetZoom(container));
+    container.classList.toggle('is-zoomed', Boolean(state.zoom));
+    container.replaceChildren(svg, tooltip, resetButton);
   }
 
   function render(container, series, options = {}) {
@@ -217,7 +289,8 @@
       container._wdbResizeObserver.disconnect();
       container._wdbResizeObserver = null;
     }
-    container._wdbChart = { series, options, force: true, lastWidth: 0, lastHeight: 0 };
+    const zoom = container._wdbChart?.zoom || null;
+    container._wdbChart = { series, options, zoom, force: true, lastWidth: 0, lastHeight: 0 };
     draw(container);
     if (typeof ResizeObserver !== 'undefined') {
       let frame = 0;
@@ -225,7 +298,7 @@
         cancelAnimationFrame(frame);
         frame = requestAnimationFrame(() => {
           const state = container._wdbChart;
-          if (state && Math.round(container.clientWidth) !== state.lastWidth) draw(container);
+          if (state && (Math.round(container.clientWidth) !== state.lastWidth || Math.round(container.clientHeight) !== state.lastHeight)) draw(container);
         });
       });
       observer.observe(container);
@@ -233,5 +306,13 @@
     }
   }
 
-  window.WDBCharts = { render, format, palette };
+  function resetZoom(container) {
+    const state = container?._wdbChart;
+    if (!state?.zoom) return;
+    state.zoom = null;
+    state.force = true;
+    draw(container);
+  }
+
+  window.WDBCharts = { render, resetZoom, format, palette };
 })();
