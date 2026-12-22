@@ -1,0 +1,71 @@
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14"]
+build-backend = "uv_build"
+
+[project]
+name = "waterdropblob"
+version = "0.1.0"
+description = "ultralight experiment tracker"
+requires-python = ">=3.14"
+readme = "README.md"
+
+[project.scripts]
+waterdropblob = "waterdropblob.__main__:main"
+
+[tool.uv.build-backend]
+module-name = "waterdropblob"
+module-root = "src"
+namespace = true
+
+[tool.ruff]
+preview = true
+target-version = "py314"
+line-length = 150
+indent-width = 2
+exclude = [".git/"]
+
+[tool.ruff.lint]
+select = [
+  "F",                # Pyflakes
+  "A",                # builtin shadowing
+  "W6",               # python 3 compat warnings
+  "E71", "E72",       # comparisons to None/True/False
+  "E112", "E113",     # indentation errors
+  "E203",             # whitespace before punctuation
+  "E272", "E275",     # whitespace around keywords
+  "E303", "E304",     # blank lines
+  "E501",             # line too long
+  "E702", "E703",     # semicolons
+  "E731",             # lambda assignment
+  "W191",             # tab indentation
+  "W291", "W293",     # trailing whitespace
+  "UP039",            # unnecessary class parentheses
+  "C416",             # unnecessary comprehension
+  "RET506", "RET507", # superfluous else after raise/continue
+  "FURB110",          # ternary instead of or
+  "RUF018",           # assignment in assert
+]
+
+[tool.ruff.format]
+exclude = ["**/*"]  # lint only, formatter disabled
+
+[tool.basedpyright]
+extraPaths = ["src"]
+typeCheckingMode = "recommended"
+
+# adopting on a json/Any-heavy codebase: the reportUnknown* family and friends
+# are one fire per use of untyped json plumbing, not bugs. tighten gradually.
+reportAny = "none"
+reportExplicitAny = "none"
+reportUnknownMemberType = "none"
+reportUnknownArgumentType = "none"
+reportUnknownVariableType = "none"
+reportUnknownParameterType = "none"
+reportMissingParameterType = "none"
+reportUnannotatedClassAttribute = "none"
+reportImplicitOverride = "none"
+reportUnusedCallResult = "none"
+# adjacent-string continuation lines are the house style for long literals
+reportImplicitStringConcatenation = "none"
+# config._schema() imports tools lazily on purpose (startup layering); runtime-clean
+reportImportCycles = "none"
