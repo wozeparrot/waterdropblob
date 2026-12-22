@@ -79,9 +79,15 @@ class ProcessIntegrationTests(unittest.TestCase):
       )
       for _ in range(4)
     ]
+    try:
+      results = [(process, *process.communicate(timeout=25)) for process in processes]
+    finally:
+      for process in processes:
+        if process.poll() is None:
+          process.kill()
+          process.communicate(timeout=5)
     ids = []
-    for process in processes:
-      stdout, stderr = process.communicate(timeout=25)
+    for process, stdout, stderr in results:
       self.assertEqual(process.returncode, 0, msg=f"stdout:\n{stdout}\nstderr:\n{stderr}")
       self.assertEqual(stderr, "")
       ids.append(stdout.strip())

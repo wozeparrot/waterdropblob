@@ -43,6 +43,35 @@ class StoreTest(unittest.TestCase):
     arguments.update(overrides)
     return self.store.create_run(**arguments)
 
+  def test_simultaneous_store_initialization(self) -> None:
+    root = self.root / "initialization-race"
+    barrier = threading.Barrier(8)
+    stores: list[Store | None] = [None] * 8
+    errors: list[BaseException] = []
+
+    def open_store(index: int) -> None:
+      try:
+        barrier.wait(timeout=10)
+        stores[index] = Store(root)
+      except BaseException as e:
+        errors.append(e)
+
+    threads = [threading.Thread(target=open_store, args=(index,)) for index in range(8)]
+    for thread in threads:
+      thread.start()
+    for thread in threads:
+      thread.join(timeout=20)
+    try:
+      self.assertEqual(errors, [])
+      self.assertTrue(all(store is not None for store in stores))
+      for store in stores:
+        assert store is not None
+        self.assertEqual(store.list_runs(), [])
+    finally:
+      for store in stores:
+        if store is not None:
+          store.close()
+
   def test_default_and_explicit_paths(self) -> None:
     with tempfile.TemporaryDirectory() as state, patch.dict(os.environ, {"XDG_STATE_HOME": state}, clear=False):
       with patch.dict(os.environ, {"WATERDROPBLOB_DIR": ""}, clear=False):

@@ -79,6 +79,56 @@ The vendored Alpine.js application provides:
 
 The local server binds only to loopback, checks Host and Origin headers, and serves a read-only dashboard without login or tokens. It is not a public ingestion server. Remote upload and authenticated hosting are designed as a later, explicit layer over the versioned `/api/v1` API.
 
+## Nix
+
+The flake packages the CLI and all dashboard assets, and runs the test suite during the build:
+
+```console
+nix build .
+nix run . -- ui
+nix flake check
+```
+
+The built command is also available at `result/bin/waterdropblob`. Use the usual UI options, for example `nix run . -- ui --port 0 --no-open`.
+
+### Using it from another flake
+
+Add Waterdropblob as an input, then use its package for the CLI or place it in a Python 3.14 environment for `import waterdropblob`:
+
+```nix
+{
+  inputs = {
+    nixpkgs.url = "github:nixos/nixpkgs/nixpkgs-unstable";
+    waterdropblob = {
+      url = "path:/home/woze/projects/waterdropblob";
+      # For a published repository, use github:OWNER/waterdropblob instead.
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
+
+  outputs = { nixpkgs, waterdropblob, ... }:
+    let
+      system = "x86_64-linux";
+      pkgs = import nixpkgs { inherit system; };
+      wdb = waterdropblob.packages.${system}.default;
+      python = pkgs.python314.withPackages (_: [ wdb ]);
+    in {
+      devShells.${system}.default = pkgs.mkShell {
+        packages = [
+          wdb    # provides the waterdropblob command
+          python # provides python with import waterdropblob available
+        ];
+      };
+    };
+}
+```
+
+For another `buildPythonPackage`, add the same `wdb` value to its `dependencies`. You can also run it directly without declaring an input:
+
+```console
+nix run path:/home/woze/projects/waterdropblob -- ui
+```
+
 ## Development
 
 ```console

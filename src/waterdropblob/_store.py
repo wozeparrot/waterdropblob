@@ -81,12 +81,25 @@ class Store:
     os.close(descriptor)
     self._lock = threading.RLock()
     self._connection = sqlite3.connect(self.path, timeout=5.0, check_same_thread=False)
-    self._connection.row_factory = sqlite3.Row
-    self._connection.execute("PRAGMA foreign_keys = ON")
-    self._connection.execute("PRAGMA busy_timeout = 5000")
-    self._connection.execute("PRAGMA journal_mode = WAL")
-    self._connection.execute("PRAGMA synchronous = NORMAL")
     try:
+      self._connection.row_factory = sqlite3.Row
+      self._connection.execute("PRAGMA foreign_keys = ON")
+      self._connection.execute("PRAGMA busy_timeout = 5000")
+      # Changing journal mode can fail immediately when several processes open a
+      # new database together, even with busy_timeout set. Retry that startup
+      # transition with a separate, bounded deadline.
+      deadline = time.monotonic() + 10.0
+      while True:
+        try:
+          self._connection.execute("PRAGMA journal_mode = WAL").fetchone()
+          break
+        except sqlite3.OperationalError as e:
+          message = str(e).lower()
+          remaining = deadline - time.monotonic()
+          if ("locked" not in message and "busy" not in message) or remaining <= 0:
+            raise
+          time.sleep(min(0.05, remaining))
+      self._connection.execute("PRAGMA synchronous = NORMAL")
       self._migrate()
     except BaseException:
       self._connection.close()
