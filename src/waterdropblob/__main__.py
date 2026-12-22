@@ -52,9 +52,11 @@ def main(argv: list[str] | None = None) -> int:
   except KeyboardInterrupt:
     pass
   finally:
-    server.observer.close()
+    # Do not wait for in-flight chart queries or daemon threads on Ctrl+C.
+    # The CLI is read-only, and interpreter/OS teardown closes their sockets
+    # and SQLite connection. Waiting here can require a second interrupt.
     server.server_close()
-    store.close()
+    server.observer.stop()
   return 0
 
 

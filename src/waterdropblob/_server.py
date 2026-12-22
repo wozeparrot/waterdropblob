@@ -120,8 +120,12 @@ class Observer:
         self.last_error = f"{type(exc).__name__}: {exc}"
         print(f"waterdropblob observer: {self.last_error}", file=sys.stderr)
 
-  def close(self) -> None:
+  def stop(self) -> None:
+    """Signal the daemon observer without waiting for an in-flight query."""
     self._stop.set()
+
+  def close(self) -> None:
+    self.stop()
     thread = self._thread
     if thread is not None:
       thread.join(timeout=2)

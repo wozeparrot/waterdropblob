@@ -129,8 +129,11 @@ class ProcessIntegrationTests(unittest.TestCase):
       with urllib.request.urlopen(health_url, timeout=5) as response:
         self.assertEqual(response.status, 200)
         self.assertEqual(json.load(response), {"ok": True})
-      process.send_signal(signal.SIGINT)
-      stdout, stderr = process.communicate(timeout=10)
+      with urllib.request.urlopen(f"{parsed.scheme}://{parsed.netloc}/api/v1/events?after=0", timeout=5) as events:
+        self.assertIn(b": connected", events.readline())
+        process.send_signal(signal.SIGINT)  # One interrupt must be enough with an open SSE stream.
+        stdout, stderr = process.communicate(timeout=5)
+        self.assertEqual(events.read().strip(), b"")
       self.assertEqual(process.returncode, 0, msg=f"stdout:\n{stdout}\nstderr:\n{stderr}")
       self.assertEqual(stderr, "")
     finally:
