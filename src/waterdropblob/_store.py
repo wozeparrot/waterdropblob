@@ -295,27 +295,30 @@ class Store:
           (run_id, metric),
         ).fetchall()
       else:
-        # Pick evenly spaced row numbers, always including both endpoints. The
-        # recursive index list avoids loading an unbounded history into Python.
+        # Number rows once, then take a bounded stride sample. Joining a recursive
+        # index list against windowed rows repeatedly evaluates the window query
+        # and becomes quadratic even for a few thousand points.
+        stride = (total + max_points - 1) // max_points
         rows = self._connection.execute(
           """
-          WITH RECURSIVE indices(i) AS (
-            SELECT 0 UNION ALL SELECT i + 1 FROM indices WHERE i < ? - 1
-          ), numbered AS (
+          WITH numbered AS (
             SELECT step, value, logged_at, revision,
-              ROW_NUMBER() OVER (ORDER BY step) AS row_number,
-              COUNT(*) OVER () AS total_count
+              ROW_NUMBER() OVER (ORDER BY step) AS row_number
             FROM metrics WHERE run_id = ? AND name = ?
           )
-          SELECT n.step, n.value, n.logged_at, n.revision
-          FROM indices
-          JOIN numbered AS n ON n.row_number = 1 + CAST(
-            indices.i * (n.total_count - 1) / (? - 1) AS INTEGER
-          )
-          ORDER BY n.step
+          SELECT step, value, logged_at, revision FROM numbered
+          WHERE row_number < ? AND (row_number - 1) % ? = 0
+          ORDER BY row_number
+          LIMIT ?
           """,
-          (max_points, run_id, metric, max_points),
+          (run_id, metric, total, stride, max_points - 1),
         ).fetchall()
+        latest = self._connection.execute(
+          "SELECT step, value, logged_at, revision FROM metrics WHERE run_id = ? AND name = ? ORDER BY step DESC LIMIT 1",
+          (run_id, metric),
+        ).fetchone()
+        assert latest is not None  # total > max_points > 1.
+        rows.append(latest)
       points = [
         {"step": row["step"], "value": row["value"], "logged_at": row["logged_at"], "revision": row["revision"]}
         for row in rows

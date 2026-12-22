@@ -181,6 +181,17 @@ class StoreTest(unittest.TestCase):
     self.assertEqual(missing["points"], [])
     self.assertEqual(missing["total"], 0)
 
+  def test_downsampling_stays_capped_at_awkward_sizes(self) -> None:
+    self.create()
+    self.store.write(self.run_id, [(step, {"loss": step}, 100.0 + step) for step in range(100)])
+    for maximum in (2, 3, 7, 50, 51):
+      with self.subTest(maximum=maximum):
+        result = self.store.history(self.run_id, "loss", max_points=maximum)
+        self.assertLessEqual(len(result["points"]), maximum)
+        self.assertEqual(result["points"][0]["step"], 0)
+        self.assertEqual(result["points"][-1]["step"], 99)
+        self.assertEqual([point["step"] for point in result["points"]], sorted(point["step"] for point in result["points"]))
+
   def test_export_never_splits_a_revision(self) -> None:
     self.create()
     self.store.write(
