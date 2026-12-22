@@ -13,7 +13,7 @@
   <script defer src="/static/app.js"></script>
   <script defer src="/static/vendor/alpine.js"></script>
 </head>
-<body x-data="dashboard" x-init="$store.tracker.start()" @keydown.window="searchShortcut($event)" @keydown.escape.window="closeOverlays()">
+<body x-data="dashboard" x-init="$store.tracker.start()" :class="{ 'has-fullscreen': $store.tracker.fullscreenMetric }" @keydown.window="searchShortcut($event)" @keydown.escape.window="closeOverlays()">
   <svg class="svg-sprite" aria-hidden="true" width="0" height="0">
     <defs>
       <symbol id="icon-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
@@ -96,6 +96,7 @@
           </div>
           <div class="topbar-right">
             <span class="connection-pill" :class="$store.tracker.connected ? 'is-live' : 'is-reconnecting'"><i></i><span x-text="$store.tracker.offline ? 'Offline' : ($store.tracker.connected ? 'Live updates' : 'Reconnecting')"></span></span>
+            <label class="row-slider" title="Maximum charts per row (scales with width)"><span x-text="$store.tracker.chartsPerRow + ' / row'"></span><input type="range" min="1" max="8" step="1" x-model.number="$store.tracker.chartsPerRow" aria-label="Maximum charts per row"></label>
             <button class="button button-small settings-button" type="button" @click="$store.tracker.openChartSettings()"><svg class="icon"><use href="#icon-settings"/></svg><span>Chart settings</span></button>
             <button class="icon-button" type="button" @click="$store.tracker.refresh()" :disabled="$store.tracker.refreshing" aria-label="Refresh dashboard" title="Refresh"><svg class="icon" :class="{ 'spin': $store.tracker.refreshing }"><use href="#icon-refresh"/></svg></button>
           </div>
@@ -116,7 +117,6 @@ wandb.finish()</pre></section></template>
             <section class="chart-workspace" aria-label="Experiment charts">
               <header class="chart-workspace-header">
                 <div><p class="eyebrow">Selected runs</p><h1>Experiment charts</h1></div>
-                <div class="workspace-help"><span>Select runs on the left. Every metric is shown by default.</span><strong>Drag horizontally on a chart to zoom.</strong></div>
                 <span class="chart-updating" x-show="$store.tracker.chartLoading">Updating charts…</span>
               </header>
 
@@ -124,19 +124,19 @@ wandb.finish()</pre></section></template>
               <template x-if="$store.tracker.selectedIds.length && !$store.tracker.chartLoading && !$store.tracker.metrics().length"><section class="state-card compact"><svg class="state-icon icon"><use href="#icon-graph"/></svg><h2>No metrics logged</h2><p>The selected runs do not have any scalar history yet.</p></section></template>
               <template x-if="$store.tracker.selectedIds.length && $store.tracker.metrics().length && !$store.tracker.visibleMetrics().length"><section class="state-card compact"><svg class="state-icon icon"><use href="#icon-settings"/></svg><h2>All charts are hidden</h2><p>Choose metrics in chart settings, or show them all.</p><button class="button" type="button" @click="$store.tracker.showAllMetrics()">Show all metrics</button></section></template>
 
-              <div class="metric-chart-list">
+              <div class="metric-chart-list" :style="{ '--charts-per-row': $store.tracker.effectiveChartsPerRow() }">
                 <template x-for="metric in $store.tracker.visibleMetrics()" :key="metric">
-                  <article class="metric-chart-panel">
+                  <article class="metric-chart-panel" :class="{ 'is-fullscreen': $store.tracker.fullscreenMetric === metric }" :role="$store.tracker.fullscreenMetric === metric ? 'dialog' : null" :aria-modal="$store.tracker.fullscreenMetric === metric ? 'true' : null">
                     <header class="metric-chart-header">
                       <div><p class="eyebrow">Metric</p><h2 x-text="metric"></h2></div>
-                      <div class="metric-chart-meta"><span x-text="$store.tracker.totalPoints(metric) + ' points'"></span><span x-show="$store.tracker.isDownsampled(metric)">downsampled</span><strong>drag to zoom</strong></div>
+                      <div class="metric-chart-meta"><span x-text="$store.tracker.totalPoints(metric) + ' points'"></span><span x-show="$store.tracker.isDownsampled(metric)">downsampled</span><strong>drag to zoom</strong><button class="fullscreen-toggle" type="button" @click="$store.tracker.toggleFullscreen(metric)" :aria-label="($store.tracker.fullscreenMetric === metric ? 'Exit fullscreen for ' : 'Fullscreen ') + metric" x-text="$store.tracker.fullscreenMetric === metric ? 'Exit fullscreen' : 'Fullscreen'"></button></div>
                     </header>
                     <div class="metric-legend" aria-label="Runs in this chart">
                       <template x-for="series in $store.tracker.seriesForMetric(metric)" :key="series.run.id"><button type="button" @click="$store.tracker.openRunDetails(series.run.id)" :title="'Inspect ' + series.run.name"><i :style="'background:' + series.color"></i><span x-text="series.run.name"></span><small x-text="series.run.group || series.run.project"></small></button></template>
                     </div>
                     <div class="chart-frame">
                       <div class="chart-canvas primary-chart" x-effect="$store.tracker.drawChart($el, metric)"></div>
-                      <div class="chart-loading-overlay" x-show="!$store.tracker.historyReady(metric)">Loading history…</div>
+                      <div class="chart-loading-overlay" x-show="!$store.tracker.historyReady(metric)" x-text="$store.tracker.error || 'Loading history…'"></div>
                     </div>
                   </article>
                 </template>
@@ -147,6 +147,7 @@ wandb.finish()</pre></section></template>
       </div>
     </div>
 
+    <button class="fullscreen-backdrop" type="button" aria-label="Exit fullscreen chart" x-show="$store.tracker.fullscreenMetric" @click="$store.tracker.closeFullscreen()"></button>
     <button class="drawer-backdrop" type="button" aria-label="Close side panel" x-show="$store.tracker.drawerOpen" @click="$store.tracker.closeDrawer()"></button>
     <aside class="right-drawer" x-show="$store.tracker.drawerOpen" role="dialog" aria-modal="true" aria-label="Run and chart settings">
       <header class="drawer-header"><div><p class="eyebrow">Inspector</p><strong x-text="$store.tracker.drawerTab === 'run' ? 'Run details' : 'Chart settings'"></strong></div><button class="icon-button" type="button" @click="$store.tracker.closeDrawer()" aria-label="Close side panel"><svg class="icon"><use href="#icon-close"/></svg></button></header>
@@ -156,6 +157,7 @@ wandb.finish()</pre></section></template>
       </div>
 
       <div class="drawer-body" x-show="$store.tracker.drawerTab === 'charts'">
+        <section class="drawer-section layout-settings"><div class="drawer-section-heading"><h2>Chart layout</h2><output x-text="$store.tracker.chartsPerRow + ' per row'"></output></div><input class="drawer-row-slider" type="range" min="1" max="8" step="1" x-model.number="$store.tracker.chartsPerRow" aria-label="Maximum charts per row"><div class="slider-ticks" aria-hidden="true"><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span><span>6</span><span>7</span><span>8</span></div><p class="drawer-help">Four columns on wide screens by default. The layout narrows automatically to fit, and mobile uses one. Use fullscreen for a closer look.</p></section>
         <section class="drawer-section"><div class="drawer-section-heading"><h2>Visible metrics</h2><span x-text="$store.tracker.visibleMetrics().length + ' / ' + $store.tracker.metrics().length"></span></div><div class="selection-actions metric-actions"><button type="button" @click="$store.tracker.showAllMetrics()">Show all</button><button type="button" @click="$store.tracker.hideAllMetrics()" :disabled="!$store.tracker.metrics().length">Hide all</button></div><p class="drawer-help">Every metric is enabled by default. Curves from all selected runs share the same charts.</p></section>
         <div class="metric-toggle-list">
           <template x-for="metric in $store.tracker.metrics()" :key="metric"><button type="button" @click="$store.tracker.toggleMetric(metric)" :aria-pressed="!$store.tracker.metricHidden(metric)"><span class="toggle-check"><svg class="icon"><use href="#icon-check"/></svg></span><span x-text="metric"></span><small x-text="$store.tracker.seriesForMetric(metric).length + ' series'"></small></button></template>

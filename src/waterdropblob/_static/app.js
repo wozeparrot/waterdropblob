@@ -13,6 +13,9 @@
       histories: {},
       historyRevisions: {},
       hiddenMetrics: [],
+      chartsPerRow: 4,
+      viewportWidth: window.innerWidth,
+      fullscreenMetric: null,
       detailRun: null,
       drawerOpen: false,
       drawerTab: 'charts',
@@ -35,15 +38,26 @@
       _events: null,
       _snapshotSequence: 0,
       _chartSequence: 0,
+      _chartWorker: null,
+      _chartQueued: false,
       _detailSequence: 0,
       _noticeSequence: 0,
       _selectionInitialized: false,
 
       async request(path) {
-        const response = await fetch(api(path), { headers: { Accept: 'application/json' }, cache: 'no-store' });
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
-        return data;
+        const controller = new AbortController();
+        const timeout = window.setTimeout(() => controller.abort(), 20_000);
+        try {
+          const response = await fetch(api(path), { headers: { Accept: 'application/json' }, cache: 'no-store', signal: controller.signal });
+          const data = await response.json().catch(() => ({}));
+          if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
+          return data;
+        } catch (error) {
+          if (error.name === 'AbortError') throw new Error('Chart data request timed out after 20 seconds');
+          throw error;
+        } finally {
+          window.clearTimeout(timeout);
+        }
       },
 
       async start() {
@@ -52,6 +66,7 @@
         window.addEventListener('online', () => { this.offline = false; this.refresh(); });
         window.addEventListener('offline', () => { this.offline = true; this.connected = false; });
         window.addEventListener('beforeunload', () => this._events?.close());
+        window.addEventListener('resize', () => { this.viewportWidth = window.innerWidth; });
         window.setInterval(() => { this.now = Date.now() / 1000; }, 15_000);
         window.setInterval(() => {
           if (!this.connected && !this.offline && !this.refreshing) this.refreshSnapshot(true);
@@ -89,7 +104,7 @@
           this.runs = Array.isArray(snapshot.runs) ? snapshot.runs : [];
           this.reconcileSelection(hadRuns);
           this.error = '';
-          await this.loadSelectedRuns(background);
+          this.loadSelectedRuns(background);
         } catch (error) {
           if (sequence === this._snapshotSequence) this.error = error.message || String(error);
         } finally {
@@ -140,14 +155,40 @@
         this.loadSelectedRuns(false);
       },
 
-      async loadSelectedRuns(background = false) {
-        const sequence = ++this._chartSequence;
+      loadSelectedRuns(background = false) {
+        // Live revisions coalesce behind the current request instead of cancelling
+        // it forever. A foreground selection change still invalidates stale work.
+        if (!background || !this._chartWorker) this._chartSequence += 1;
+        this._chartQueued = true;
         if (!background) this.chartLoading = true;
+        if (this._chartWorker) return this._chartWorker;
+        this._chartWorker = (async () => {
+          try {
+            while (this._chartQueued) {
+              this._chartQueued = false;
+              const sequence = this._chartSequence;
+              try {
+                await this._loadChartData(sequence);
+              } finally {
+                if (sequence === this._chartSequence) this.chartLoading = false;
+              }
+            }
+          } finally {
+            this._chartWorker = null;
+            this.chartLoading = false;
+          }
+        })();
+        return this._chartWorker;
+      },
+
+      async _loadChartData(sequence) {
         if (!this.selectedIds.length) {
-          this.chartRuns = [];
-          this.histories = {};
-          this.historyRevisions = {};
-          this.chartLoading = false;
+          if (sequence === this._chartSequence) {
+            this.closeFullscreen();
+            this.chartRuns = [];
+            this.histories = {};
+            this.historyRevisions = {};
+          }
           return;
         }
         try {
@@ -155,6 +196,7 @@
           const details = await Promise.all(ids.map(id => this.request(`/run?id=${encodeURIComponent(id)}`)));
           if (sequence !== this._chartSequence) return;
           this.chartRuns = details;
+          if (this.fullscreenMetric && !this.metrics().includes(this.fullscreenMetric)) this.closeFullscreen();
           if (this.detailRun) {
             const refreshed = details.find(run => run.id === this.detailRun.id);
             if (refreshed) this.detailRun = refreshed;
@@ -188,8 +230,6 @@
           this.error = '';
         } catch (error) {
           if (sequence === this._chartSequence) this.error = error.message || String(error);
-        } finally {
-          if (sequence === this._chartSequence) this.chartLoading = false;
         }
       },
 
@@ -200,14 +240,34 @@
       visibleMetrics() { return this.metrics().filter(metric => !this.hiddenMetrics.includes(metric)); },
       metricHidden(metric) { return this.hiddenMetrics.includes(metric); },
 
+      effectiveChartsPerRow() {
+        const requested = Math.max(1, Math.min(8, Number(this.chartsPerRow) || 4));
+        if (this.viewportWidth <= 760) return 1;
+        const sidebarWidth = this.viewportWidth <= 1050 ? 270 : 300;
+        const horizontalPadding = this.viewportWidth <= 1050 ? 24 : 36;
+        const availableWidth = Math.max(240, this.viewportWidth - sidebarWidth - horizontalPadding);
+        const fittingColumns = Math.max(1, Math.floor((availableWidth + 18) / 258));
+        return Math.min(requested, fittingColumns);
+      },
+
+      toggleFullscreen(metric) {
+        this.fullscreenMetric = this.fullscreenMetric === metric ? null : metric;
+      },
+
+      closeFullscreen() { this.fullscreenMetric = null; },
+
       toggleMetric(metric) {
         this.hiddenMetrics = this.metricHidden(metric)
           ? this.hiddenMetrics.filter(value => value !== metric)
           : [...this.hiddenMetrics, metric];
+        if (this.fullscreenMetric === metric && this.metricHidden(metric)) this.closeFullscreen();
       },
 
       showAllMetrics() { this.hiddenMetrics = []; },
-      hideAllMetrics() { this.hiddenMetrics = this.metrics(); },
+      hideAllMetrics() {
+        this.hiddenMetrics = this.metrics();
+        this.closeFullscreen();
+      },
 
       seriesForMetric(metric) {
         return this.chartRuns.filter(run => (run.metrics || []).includes(metric)).map(run => ({
@@ -221,10 +281,7 @@
 
       historyReady(metric) {
         const series = this.seriesForMetric(metric);
-        return series.length > 0 && series.every(item => {
-          const key = historyKey(item.run.id, metric);
-          return Boolean(this.histories[key]) && this.historyRevisions[key] === item.run.revision;
-        });
+        return series.length > 0 && series.every(item => Boolean(this.histories[historyKey(item.run.id, metric)]));
       },
 
       totalPoints(metric) {
@@ -246,6 +303,7 @@
       seriesColor(index) { return COLORS[((index % COLORS.length) + COLORS.length) % COLORS.length]; },
 
       async openRunDetails(id) {
+        this.closeFullscreen();
         const sequence = ++this._detailSequence;
         this.drawerOpen = true;
         this.drawerTab = 'run';
@@ -263,6 +321,7 @@
       },
 
       openChartSettings() {
+        this.closeFullscreen();
         this._detailSequence += 1;
         this.drawerTab = 'charts';
         this.drawerOpen = true;
@@ -337,6 +396,7 @@
       sidebarOpen: false,
       closeOverlays() {
         this.sidebarOpen = false;
+        Alpine.store('tracker').closeFullscreen();
         Alpine.store('tracker').closeDrawer();
       },
       searchShortcut(event) {
