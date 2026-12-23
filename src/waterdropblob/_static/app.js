@@ -468,7 +468,7 @@
           id: run.id,
           label: run.name,
           run,
-          color: this.seriesColor(this.selectedIds.indexOf(run.id)),
+          color: this.seriesColor(run.id),
           points: this.histories[historyKey(run.id, metric)]?.points || [],
         }));
       },
@@ -499,7 +499,15 @@
         window.WDBCharts.render(element, series, { label: metric, zoom: this.sharedZoom, onZoom: range => this.setSharedZoom(range) });
       },
 
-      seriesColor(index) { return COLORS[((index % COLORS.length) + COLORS.length) % COLORS.length]; },
+      seriesColor(runId) {
+        // FNV-1a gives each UUID a stable palette slot across selections/reloads.
+        let hash = 2166136261;
+        for (let index = 0; index < runId.length; index += 1) {
+          hash ^= runId.charCodeAt(index);
+          hash = Math.imul(hash, 16777619);
+        }
+        return COLORS[(hash >>> 0) % COLORS.length];
+      },
 
       async openRunDetails(id) {
         this.closeFullscreen();
