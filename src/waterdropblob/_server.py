@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import mimetypes
 import queue
+import secrets
 import sys
 import threading
 from collections import deque
@@ -13,7 +14,7 @@ from pathlib import Path
 from typing import Any, cast
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from ._store import Store
+from ._store import RevisionConflict, Store
 
 Json = dict[str, Any]
 
@@ -142,8 +143,12 @@ class WaterdropHTTPServer(ThreadingHTTPServer):
     handler: type[BaseHTTPRequestHandler],
     *,
     observer: Observer,
+    allow_remote: bool = False,
+    write_token: str | None = None,
   ):
     self.observer = observer
+    self.allow_remote = allow_remote
+    self.write_token = write_token
     super().__init__(server_address, handler)
 
 
@@ -167,6 +172,9 @@ def make_handler(static_dir: Path) -> type[BaseHTTPRequestHandler]:
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - stdlib override
       return  # Keep the local UI quiet.
+
+    def _public_request_allowed(self) -> bool:
+      return self.app.allow_remote or (self._host_allowed() and self._origin_allowed())
 
     def _host_allowed(self) -> bool:
       return self.headers.get("Host", "") in {f"127.0.0.1:{self.app.server_port}", f"localhost:{self.app.server_port}"}
@@ -241,7 +249,7 @@ def make_handler(static_dir: Path) -> type[BaseHTTPRequestHandler]:
     def do_GET(self) -> None:
       parsed = urlsplit(self.path)
       query = parse_qs(parsed.query, keep_blank_values=True)
-      if not self._host_allowed() or not self._origin_allowed():
+      if not self._public_request_allowed():
         self._send(403, b"forbidden\n", "text/plain; charset=utf-8")
         return
       if parsed.path == "/":
@@ -314,7 +322,47 @@ def make_handler(static_dir: Path) -> type[BaseHTTPRequestHandler]:
       self._send(404, b"not found\n", "text/plain; charset=utf-8")
 
     def do_POST(self) -> None:
-      self._json({"error": "this local dashboard is read-only"}, 405)
+      parsed = urlsplit(self.path)
+      parts = parsed.path.split("/")
+      if not self._public_request_allowed():
+        self._send(403, b"forbidden\n", "text/plain; charset=utf-8")
+        return
+      if len(parts) != 6 or parts[1] != "api" or parts[2] != "v1" or parts[3] != "runs" or parts[5] != "batches" or not self.app.write_token:
+        self._json({"error": "this dashboard is read-only"}, 405)
+        return
+      run_id = unquote(parts[4])
+      authorization = self.headers.get("Authorization", "")
+      if not authorization:
+        self._json({"error": "a bearer token is required"}, 401)
+        return
+      if not secrets.compare_digest(authorization, f"Bearer {self.app.write_token}"):
+        self._json({"error": "invalid write token"}, 403)
+        return
+      if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+        self._json({"error": "Content-Type must be application/json"}, 415)
+        return
+      try:
+        length = int(self.headers.get("Content-Length", "-1"))
+        if length < 0:
+          self._json({"error": "Content-Length is required"}, 411)
+          return
+        if length > 32 * 1024 * 1024:
+          self._json({"error": "request body is too large"}, 413)
+          return
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+          raise ValueError("incomplete request body")
+        payload = json.loads(raw.decode("utf-8"))
+        if not isinstance(payload, dict) or not isinstance(payload.get("run"), dict) or payload["run"].get("id") != run_id:
+          raise ValueError("run id in URL and payload must match")
+        result = self.app.observer.store.import_batch(run_id, payload)
+      except RevisionConflict as e:
+        self._json({"error": str(e)}, 409)
+        return
+      except (ValueError, KeyError, UnicodeDecodeError, json.JSONDecodeError) as e:
+        self._json({"error": str(e)}, 400)
+        return
+      self._json(result)
 
   return Handler
 
@@ -324,6 +372,8 @@ def create_server(
   host: str = "127.0.0.1",
   port: int = 8000,
   poll_interval: float = 0.5,
+  allow_remote: bool = False,
+  write_token: str | None = None,
 ) -> WaterdropHTTPServer:
   observer = Observer(store, poll_interval=poll_interval)
   static_dir = Path(__file__).with_name("_static")
@@ -331,4 +381,6 @@ def create_server(
     (host, port),
     make_handler(static_dir),
     observer=observer,
+    allow_remote=allow_remote,
+    write_token=write_token,
   )

@@ -12,6 +12,7 @@ import urllib.parse
 from email.message import Message
 from http import HTTPStatus
 
+from unittest import mock
 from waterdropblob._server import EventHub, WaterdropHTTPServer, create_server
 from waterdropblob._store import Store
 
@@ -116,6 +117,67 @@ class ServerTests(unittest.TestCase):
     self.assertEqual(json.loads(body)["histories"], {})
     status, _, _ = self.request(f"/api/v1/charts?runs={self.run_id}&known=not-json")
     self.assertEqual(status, HTTPStatus.BAD_REQUEST)
+
+  def enable_hosting(self) -> None:
+    self.server.shutdown()
+    self.thread.join(timeout=2)
+    self.server.observer.close()
+    self.server.server_close()
+    self.server = create_server(self.store, port=0, poll_interval=0.05, allow_remote=True, write_token="secret")
+    self.server.observer.start()
+    self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+    self.thread.start()
+    self.base = f"http://127.0.0.1:{self.server.server_port}"
+
+  def post(self, path: str, payload: object, token: str | None = None, content_type: str = "application/json") -> tuple[int, bytes, Message]:
+    headers = {"Content-Type": content_type}
+    if token is not None:
+      headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(
+      self.base + path,
+      data=json.dumps(payload).encode(),
+      headers=headers,
+      method="POST",
+    )
+    try:
+      with urllib.request.urlopen(request, timeout=3) as response:
+        return response.status, response.read(), response.headers
+    except urllib.error.HTTPError as e:
+      try:
+        return e.code, e.read(), e.headers
+      finally:
+        e.close()
+
+  def test_local_post_is_read_only(self) -> None:
+    status, _, _ = self.post(f"/api/v1/runs/{self.run_id}/batches", {"run": {"id": self.run_id}}, "secret")
+    self.assertEqual(status, HTTPStatus.METHOD_NOT_ALLOWED)
+
+  def test_hosted_upload_auth_and_public_reads(self) -> None:
+    self.enable_hosting()
+    imported = {"ok": True, "run_id": self.run_id, "received": 0, "revision": 2, "next_revision": 2}
+    payload = {"run": {"id": self.run_id}, "metrics": [], "next_revision": 2}
+    status, _, _ = self.post(f"/api/v1/runs/{self.run_id}/batches", payload)
+    self.assertEqual(status, HTTPStatus.UNAUTHORIZED)
+    status, _, _ = self.post(f"/api/v1/runs/{self.run_id}/batches", payload, "wrong")
+    self.assertEqual(status, HTTPStatus.FORBIDDEN)
+    with mock.patch.object(self.store, "import_batch", return_value=imported) as import_batch:
+      status, body, _ = self.post(f"/api/v1/runs/{self.run_id}/batches", payload, "secret")
+      self.assertEqual(status, HTTPStatus.OK)
+      self.assertEqual(json.loads(body), imported)
+      import_batch.assert_called_once_with(self.run_id, payload)
+    status, _, _ = self.request("/api/v1/health", headers={"Host": "public.example", "Origin": "https://public.example"})
+    self.assertEqual(status, HTTPStatus.OK)
+
+  def test_hosted_upload_validation_and_conflict(self) -> None:
+    self.enable_hosting()
+    status, _, _ = self.post(f"/api/v1/runs/{self.run_id}/batches", {"run": {"id": self.run_id}}, "secret", "text/plain")
+    self.assertEqual(status, HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+    status, _, _ = self.post(f"/api/v1/runs/{self.run_id}/batches", {"run": {"id": "other"}}, "secret")
+    self.assertEqual(status, HTTPStatus.BAD_REQUEST)
+    from waterdropblob._store import RevisionConflict
+    with mock.patch.object(self.store, "import_batch", side_effect=RevisionConflict("revision conflict")):
+      status, _, _ = self.post(f"/api/v1/runs/{self.run_id}/batches", {"run": {"id": self.run_id}}, "secret")
+      self.assertEqual(status, HTTPStatus.CONFLICT)
 
   def test_host_origin_and_static_containment(self) -> None:
     status, body, headers = self.request("/")

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import sqlite3
 import threading
@@ -12,7 +13,13 @@ from collections import OrderedDict
 from typing import Any
 
 Json = dict[str, Any]
-_SCHEMA_VERSION = 1
+
+
+class RevisionConflict(Exception):
+  """Incoming data diverges from the revision already stored remotely."""
+
+
+_SCHEMA_VERSION = 2
 _DATABASE_NAME = "waterdropblob.sqlite3"
 
 _SCHEMA = """
@@ -48,6 +55,15 @@ CREATE INDEX IF NOT EXISTS runs_group_updated
   ON runs(project, group_name, updated_at DESC);
 CREATE INDEX IF NOT EXISTS metrics_run_revision
   ON metrics(run_id, revision);
+
+CREATE TABLE IF NOT EXISTS sync_state (
+  run_id TEXT NOT NULL,
+  remote_url TEXT NOT NULL,
+  last_ack_revision INTEGER NOT NULL DEFAULT 0,
+  last_synced_at REAL,
+  last_error TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (run_id, remote_url)
+);
 """
 
 
@@ -58,6 +74,75 @@ def _json(value: Any) -> str:
 def _validate_integer(value: object, message: str, *, minimum: int = 1) -> None:
   if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
     raise ValueError(message)
+
+
+def _finite_number(value: Any, label: str) -> float:
+  if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    raise ValueError(f"{label} must be a finite number")
+  return float(value)
+
+
+def _import_payload(run_id: str, payload: Any) -> tuple[Json, list[Json], int, int]:
+  if not isinstance(payload, dict) or not isinstance(payload.get("run"), dict):
+    raise ValueError("payload.run must be an object")
+  run = payload["run"]
+  if run.get("id") != run_id:
+    raise ValueError("run id does not match the upload path")
+  for field in ("project", "name"):
+    if not isinstance(run.get(field), str) or not run[field].strip():
+      raise ValueError(f"run.{field} must be a non-empty string")
+  if run.get("group") is not None and not isinstance(run["group"], str):
+    raise ValueError("run.group must be a string or null")
+  if not isinstance(run.get("config"), dict) or not isinstance(run.get("tags"), list) or not all(isinstance(tag, str) for tag in run["tags"]):
+    raise ValueError("run.config/run.tags are invalid")
+  if not isinstance(run.get("notes"), str) or run.get("status") not in {"running", "finished", "failed"}:
+    raise ValueError("run.notes/run.status are invalid")
+  normalized: Json = {
+    "id": run_id,
+    "project": run["project"],
+    "name": run["name"],
+    "group": run["group"],
+    "config": run["config"],
+    "tags": run["tags"],
+    "notes": run["notes"],
+    "status": run["status"],
+    "created_at": _finite_number(run.get("created_at"), "run.created_at"),
+    "updated_at": _finite_number(run.get("updated_at"), "run.updated_at"),
+    "finished_at": None if run.get("finished_at") is None else _finite_number(run["finished_at"], "run.finished_at"),
+  }
+  _validate_integer(run.get("last_step"), "run.last_step must be at least -1", minimum=-1)
+  _validate_integer(run.get("revision"), "run.revision must be positive")
+  normalized["last_step"] = run["last_step"]
+  normalized["revision"] = run["revision"]
+  _json(normalized["config"])
+  _json(normalized["tags"])
+  after = payload.get("after_revision", 0)
+  following = payload.get("next_revision", normalized["revision"])
+  _validate_integer(after, "after_revision must be non-negative", minimum=0)
+  _validate_integer(following, "next_revision must be non-negative", minimum=0)
+  if following < after:
+    raise ValueError("next_revision cannot be less than after_revision")
+  raw_metrics = payload.get("metrics")
+  if not isinstance(raw_metrics, list):
+    raise ValueError("payload.metrics must be a list")
+  metrics: list[Json] = []
+  for item in raw_metrics:
+    if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"].strip():
+      raise ValueError("metric names must be non-empty strings")
+    if "\x00" in item["name"]:
+      raise ValueError("metric names must not contain a null character")
+    _validate_integer(item.get("step"), "metric step must be non-negative", minimum=0)
+    _validate_integer(item.get("revision"), "metric revision must be positive")
+    if item["revision"] > normalized["revision"]:
+      raise ValueError("metric revision cannot exceed run.revision")
+    metrics.append({
+      "name": item["name"],
+      "step": item["step"],
+      "value": _finite_number(item.get("value"), "metric.value"),
+      "logged_at": _finite_number(item.get("logged_at"), "metric.logged_at"),
+      "revision": item["revision"],
+    })
+  return normalized, metrics, after, following
 
 
 class Store:
@@ -113,8 +198,10 @@ class Store:
       version = int(self._connection.execute("PRAGMA user_version").fetchone()[0])
       if version == _SCHEMA_VERSION:
         return
-      if version != 0:
+      if version not in (0, 1):
         raise sqlite3.DatabaseError(f"unsupported Waterdropblob schema version {version}")
+      # Version 2 adds sync_state. CREATE IF NOT EXISTS makes the same script
+      # safe for fresh databases and upgrades from version 1.
       self._connection.executescript(f"BEGIN IMMEDIATE;\n{_SCHEMA}\nPRAGMA user_version = {_SCHEMA_VERSION};\nCOMMIT;")
 
   def close(self) -> None:
@@ -175,6 +262,26 @@ class Store:
         (run_id, project, name, group, _json(config), _json(tags), notes, created_at, created_at),
       )
     return self.get_run(run_id)
+
+  def resume_run(self, run_id: str, resumed_at: float) -> Json:
+    """Reopen an existing run without changing its metadata or step position."""
+    with self._lock:
+      cursor = self._connection.execute(
+        """
+        UPDATE runs
+        SET status = 'running', finished_at = NULL,
+          revision = revision + 1, updated_at = MAX(updated_at, ?)
+        WHERE id = ?
+        """,
+        (float(resumed_at), run_id),
+      )
+      if cursor.rowcount == 0:
+        raise KeyError(f"unknown run {run_id!r}")
+      self._connection.commit()
+      for key in tuple(self._history_cache):
+        if key[0] == run_id:
+          del self._history_cache[key]
+      return self.get_run(run_id)
 
   def _run_row(self, run_id: str) -> sqlite3.Row:
     row = self._connection.execute(f"{self._RUN_SELECT} WHERE r.id = ?", (run_id,)).fetchone()
@@ -374,6 +481,117 @@ class Store:
             continue
           histories.setdefault(run_id, {})[metric] = self.history(run_id, metric, max_points=max_points)
       return {"runs": runs, "histories": histories}
+
+  def import_batch(self, run_id: str, payload: dict[str, Any]) -> Json:
+    """Atomically import a revision batch with retry and divergence protection."""
+    run, metrics, _after_revision, next_revision = _import_payload(run_id, payload)
+    with self._lock:
+      try:
+        self._connection.execute("BEGIN IMMEDIATE")
+        existing = self._connection.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+        if existing is not None and int(existing["revision"]) == run["revision"]:
+          expected = (
+            ("project", run["project"], existing["project"]),
+            ("name", run["name"], existing["name"]),
+            ("group", run["group"], existing["group_name"]),
+            ("config", _json(run["config"]), existing["config_json"]),
+            ("tags", _json(run["tags"]), existing["tags_json"]),
+            ("notes", run["notes"], existing["notes"]),
+            ("status", run["status"], existing["status"]),
+            ("created_at", run["created_at"], existing["created_at"]),
+            ("updated_at", run["updated_at"], existing["updated_at"]),
+            ("finished_at", run["finished_at"], existing["finished_at"]),
+            ("last_step", run["last_step"], existing["last_step"]),
+          )
+          for field, incoming, current in expected:
+            if incoming != current:
+              raise RevisionConflict(f"run {run_id!r} has different {field} at revision {run['revision']}")
+        self._connection.execute(
+          """
+          INSERT INTO runs (
+            id, project, name, group_name, config_json, tags_json, notes,
+            status, created_at, updated_at, finished_at, last_step, revision
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            project = excluded.project, name = excluded.name, group_name = excluded.group_name,
+            config_json = excluded.config_json, tags_json = excluded.tags_json, notes = excluded.notes,
+            status = excluded.status,
+            created_at = MIN(runs.created_at, excluded.created_at),
+            updated_at = MAX(runs.updated_at, excluded.updated_at),
+            finished_at = excluded.finished_at,
+            last_step = MAX(runs.last_step, excluded.last_step),
+            revision = MAX(runs.revision, excluded.revision)
+          WHERE excluded.revision > runs.revision
+          """,
+          (
+            run_id, run["project"], run["name"], run["group"], _json(run["config"]), _json(run["tags"]), run["notes"],
+            run["status"], run["created_at"], run["updated_at"], run["finished_at"], run["last_step"], run["revision"],
+          ),
+        )
+        for metric in metrics:
+          current = self._connection.execute(
+            "SELECT value, logged_at, revision FROM metrics WHERE run_id = ? AND name = ? AND step = ?",
+            (run_id, metric["name"], metric["step"]),
+          ).fetchone()
+          if current is not None:
+            if int(current["revision"]) > metric["revision"]:
+              continue
+            if int(current["revision"]) == metric["revision"]:
+              if float(current["value"]) != metric["value"] or float(current["logged_at"]) != metric["logged_at"]:
+                raise RevisionConflict(
+                  f"metric {metric['name']!r} at step {metric['step']} differs at revision {metric['revision']}"
+                )
+              continue
+          self._connection.execute(
+            """
+            INSERT INTO metrics (run_id, name, step, value, logged_at, revision)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(run_id, name, step) DO UPDATE SET
+              value = excluded.value, logged_at = excluded.logged_at, revision = excluded.revision
+            WHERE excluded.revision > metrics.revision
+            """,
+            (run_id, metric["name"], metric["step"], metric["value"], metric["logged_at"], metric["revision"]),
+          )
+        revision = int(self._connection.execute("SELECT revision FROM runs WHERE id = ?", (run_id,)).fetchone()[0])
+        self._connection.commit()
+      except BaseException:
+        self._connection.rollback()
+        raise
+      for key in tuple(self._history_cache):
+        if key[0] == run_id:
+          del self._history_cache[key]
+      return {"ok": True, "run_id": run_id, "received": len(metrics), "revision": revision, "next_revision": next_revision}
+
+  def get_sync_state(self, run_id: str, remote_url: str) -> Json:
+    with self._lock:
+      row = self._connection.execute(
+        "SELECT run_id, remote_url, last_ack_revision, last_synced_at, last_error FROM sync_state WHERE run_id = ? AND remote_url = ?",
+        (run_id, remote_url),
+      ).fetchone()
+      if row is None:
+        return {"run_id": run_id, "remote_url": remote_url, "last_ack_revision": 0, "last_synced_at": None, "last_error": ""}
+      return dict(row)
+
+  def set_sync_state(self, run_id: str, remote_url: str, last_ack_revision: int, last_synced_at: float, last_error: str = "") -> None:
+    _validate_integer(last_ack_revision, "last_ack_revision must be non-negative", minimum=0)
+    if not remote_url:
+      raise ValueError("remote_url and last_error are invalid")
+    with self._lock, self._connection:
+      self._connection.execute(
+        """
+        INSERT INTO sync_state (run_id, remote_url, last_ack_revision, last_synced_at, last_error)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(run_id, remote_url) DO UPDATE SET
+          last_ack_revision = excluded.last_ack_revision,
+          last_synced_at = excluded.last_synced_at,
+          last_error = excluded.last_error
+        """,
+        (run_id, remote_url, last_ack_revision, float(last_synced_at), last_error),
+      )
+
+  def set_sync_error(self, run_id: str, remote_url: str, last_error: str) -> None:
+    state = self.get_sync_state(run_id, remote_url)
+    self.set_sync_state(run_id, remote_url, int(state["last_ack_revision"]), time.time(), last_error)
 
   def export_batch(self, run_id: str, after_revision: int = 0, limit: int = 1000) -> Json:
     _validate_integer(after_revision, "after_revision must be a non-negative integer", minimum=0)

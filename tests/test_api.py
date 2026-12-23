@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import io
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from contextlib import redirect_stderr
 from unittest import mock
 
 import waterdropblob
@@ -163,6 +165,53 @@ class RunAPITests(unittest.TestCase):
       self.assertEqual(saved["status"], "finished")
     finally:
       store.close()
+
+  def test_resume_restores_step_and_original_metadata(self):
+    original = self.init(id="resume-me", project="original", name="first", group="g", config={"lr": 0.1}, notes="keep")
+    original.log({"x": 1}, step=4)
+    original.finish()
+    with self.assertRaisesRegex(ValueError, "already exists"):
+      self.init(id="resume-me")
+    resumed = self.init(id="resume-me", resume="allow", project="ignored", name="ignored")
+    self.assertTrue(resumed._resumed)
+    self.assertEqual(resumed.project, "original")
+    self.assertEqual(resumed.name, "first")
+    self.assertEqual(resumed.group, "g")
+    self.assertEqual(resumed.config, {"lr": 0.1})
+    self.assertEqual(resumed.notes, "keep")
+    resumed.log({"x": 2})
+    resumed.finish()
+    store = Store(self.root)
+    try:
+      saved = store.get_run("resume-me")
+      self.assertEqual(saved["last_step"], 5)
+      self.assertEqual(store.history("resume-me", "x")["total"], 2)
+    finally:
+      store.close()
+    with self.assertRaisesRegex(KeyError, "unknown run"):
+      self.init(id="missing", resume="must")
+
+  def test_startup_and_finish_logging_include_run_id_and_database(self):
+    stream = io.StringIO()
+    with redirect_stderr(stream):
+      run = self.init(project="logging", group="g")
+    startup = stream.getvalue()
+    self.assertIn(run.id, startup)
+    self.assertIn("started", startup)
+    self.assertIn("db=", startup)
+    self.assertNotIn("token", startup.lower())
+    stream = io.StringIO()
+    with redirect_stderr(stream):
+      run.finish()
+    output = stream.getvalue()
+    self.assertIn(run.id, output)
+    self.assertIn("finished", output)
+    self.assertIn("revision=", output)
+
+  def test_remote_requires_write_token(self):
+    with mock.patch.dict("os.environ", {"WATERDROPBLOB_REMOTE": "http://localhost", "WATERDROPBLOB_WRITE_TOKEN": ""}):
+      with self.assertRaisesRegex(ValueError, "WRITE_TOKEN"):
+        self.init()
 
   def test_writer_error_is_raised_by_finish(self):
     run = self.init()

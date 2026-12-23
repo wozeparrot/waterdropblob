@@ -7,9 +7,10 @@ from pathlib import Path
 from typing import Any
 
 from ._run import Run
+from ._sync import SyncError
 
 __version__ = "0.1.0"
-__all__ = ["Run", "finish", "init", "log"]
+__all__ = ["Run", "SyncError", "finish", "init", "log"]
 
 _active_lock = threading.RLock()
 _active_run: Run | None = None
@@ -30,6 +31,10 @@ def init(
   dir: str | Path | None = None,  # noqa: A002 - public W&B-compatible argument
   tags: Iterable[str] | None = None,
   notes: str | None = None,
+  id: str | None = None,  # noqa: A002 - public W&B-compatible argument
+  resume: str | None = None,
+  remote: str | None = None,
+  sync_timeout: float = 30.0,
 ) -> Run:
   """Create a local run and make it the module's active run."""
   global _active_run
@@ -44,6 +49,10 @@ def init(
       dir=dir,
       tags=tags,
       notes=notes,
+      id=id,
+      resume=resume,
+      remote=remote,
+      sync_timeout=sync_timeout,
       on_close=_run_closed,
     )
     _active_run = run

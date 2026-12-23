@@ -1,5 +1,6 @@
 # pyright: reportUninitializedInstanceVariable=false
 from __future__ import annotations
+import copy
 
 import os
 import sqlite3
@@ -11,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from waterdropblob._store import Store
+from waterdropblob._store import RevisionConflict, Store
 
 
 class StoreTest(unittest.TestCase):
@@ -219,6 +220,100 @@ class StoreTest(unittest.TestCase):
     self.assertEqual(set(changed["histories"]), {self.run_id})
     self.assertEqual(changed["histories"][self.run_id]["loss"]["total"], 3)
     self.assertEqual(changed["histories"][self.run_id]["accuracy"]["total"], 2)
+
+  def test_import_roundtrip_idempotency_and_conflicts(self) -> None:
+    self.create()
+    self.store.write(self.run_id, [(0, {"loss": 1}, 101.0), (1, {"loss": 0.5}, 102.0)], finish=True, finished_at=103.0)
+    payload = self.store.export_batch(self.run_id)
+    remote_root = self.root / "remote"
+    with Store(remote_root) as remote:
+      result = remote.import_batch(self.run_id, payload)
+      self.assertEqual(result["received"], 2)
+      self.assertEqual(result["revision"], payload["run"]["revision"])
+      saved = remote.get_run(self.run_id)
+      self.assertEqual(saved["project"], "vision")
+      self.assertEqual(saved["group"], "resnet")
+      self.assertEqual(saved["status"], "finished")
+      self.assertEqual(saved["last_step"], 1)
+      self.assertEqual(saved["sample_count"], 2)
+      self.assertEqual(saved["latest"]["loss"]["value"], 0.5)
+
+      remote.import_batch(self.run_id, payload)
+      self.assertEqual(remote.get_run(self.run_id)["sample_count"], 2)
+
+      divergent = copy.deepcopy(payload)
+      divergent["run"]["name"] = "different"
+      with self.assertRaises(RevisionConflict):
+        remote.import_batch(self.run_id, divergent)
+      self.assertEqual(remote.get_run(self.run_id)["name"], "baseline")
+
+      divergent = copy.deepcopy(payload)
+      divergent["metrics"][0]["value"] = 99
+      with self.assertRaises(RevisionConflict):
+        remote.import_batch(self.run_id, divergent)
+      self.assertEqual(remote.get_run(self.run_id)["latest"]["loss"]["value"], 0.5)
+
+      newer = copy.deepcopy(payload)
+      newer["run"]["revision"] += 1
+      newer["run"]["name"] = "newer-name"
+      newer["next_revision"] = newer["run"]["revision"]
+      remote.import_batch(self.run_id, newer)
+      self.assertEqual(remote.get_run(self.run_id)["name"], "newer-name")
+      remote.import_batch(self.run_id, payload)  # An older retry cannot clobber it.
+      self.assertEqual(remote.get_run(self.run_id)["name"], "newer-name")
+
+  def test_import_empty_run_and_validation(self) -> None:
+    self.create()
+    payload = self.store.export_batch(self.run_id)
+    with Store(self.root / "empty-remote") as remote:
+      remote.import_batch(self.run_id, payload)
+      self.assertEqual(remote.get_run(self.run_id)["sample_count"], 0)
+    mismatched = copy.deepcopy(payload)
+    mismatched["run"]["id"] = "another-run"
+    with self.assertRaises(ValueError):
+      self.store.import_batch(self.run_id, mismatched)
+    nonfinite = copy.deepcopy(payload)
+    nonfinite["metrics"].append({"name": "bad", "step": 0, "value": float("nan"), "logged_at": 101.0, "revision": 1})
+    with self.assertRaises(ValueError):
+      self.store.import_batch(self.run_id, nonfinite)
+
+  def test_resume_and_sync_checkpoints(self) -> None:
+    self.create()
+    self.store.write(self.run_id, [(7, {"loss": 1}, 101.0)], finish=True, finished_at=102.0)
+    before = self.store.get_run(self.run_id)
+    resumed = self.store.resume_run(self.run_id, 200.0)
+    self.assertEqual(resumed["status"], "running")
+    self.assertIsNone(resumed["finished_at"])
+    self.assertEqual(resumed["last_step"], 7)
+    self.assertEqual(resumed["revision"], before["revision"] + 1)
+    self.assertEqual(resumed["config"], before["config"])
+    with self.assertRaises(KeyError):
+      self.store.resume_run("missing", 200.0)
+
+    url = "https://metrics.example.com"
+    initial = self.store.get_sync_state(self.run_id, url)
+    self.assertEqual(initial["last_ack_revision"], 0)
+    self.assertEqual(initial["last_error"], "")
+    self.store.set_sync_state(self.run_id, url, 4, 123.0)
+    self.assertEqual(self.store.get_sync_state(self.run_id, url)["last_ack_revision"], 4)
+    self.store.set_sync_error(self.run_id, url, "offline")
+    state = self.store.get_sync_state(self.run_id, url)
+    self.assertEqual(state["last_ack_revision"], 4)
+    self.assertEqual(state["last_error"], "offline")
+    self.assertNotEqual(state["last_synced_at"], 123.0)
+
+  def test_version_one_database_migrates_to_version_two(self) -> None:
+    root = self.root / "migration"
+    store = Store(root)
+    store.close()
+    connection = sqlite3.connect(root / "waterdropblob.sqlite3")
+    connection.execute("PRAGMA user_version = 1")
+    connection.execute("DROP TABLE sync_state")
+    connection.close()
+    with Store(root) as migrated:
+      version = migrated._connection.execute("PRAGMA user_version").fetchone()[0]
+      self.assertEqual(version, 2)
+      self.assertEqual(migrated.get_sync_state("run", "remote")["last_ack_revision"], 0)
 
   def test_export_never_splits_a_revision(self) -> None:
     self.create()

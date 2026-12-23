@@ -6,6 +6,7 @@ import copy
 import json
 import math
 import numbers
+import os
 import queue
 import sys
 import threading
@@ -15,8 +16,10 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, overload
+from urllib.parse import urlsplit
 
 from ._store import Store
+from ._sync import RemoteSyncer
 
 Metric = int | float
 
@@ -118,6 +121,19 @@ def _notes(value: Any) -> str:
   return value
 
 
+def _remote(value: str | None) -> str | None:
+  value = value if value is not None else os.environ.get("WATERDROPBLOB_REMOTE")
+  if value is None or value == "off" or not value.strip():
+    return None
+  value = value.strip().rstrip("/")
+  parsed = urlsplit(value)
+  if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    raise ValueError("remote must be an http(s) URL or 'off'")
+  if parsed.username or parsed.password:
+    raise ValueError("remote credentials must use WATERDROPBLOB_WRITE_TOKEN, not the URL")
+  return value
+
+
 class Run:
   """A local experiment run.
 
@@ -135,9 +151,17 @@ class Run:
     dir: str | Path | None = None,  # noqa: A002 - public W&B-compatible argument
     tags: Iterable[str] | None = None,
     notes: str | None = None,
+    id: str | None = None,  # noqa: A002 - public W&B-compatible argument
+    resume: str | None = None,
+    remote: str | None = None,
+    sync_timeout: float = 30.0,
     on_close: Callable[[Run], None] | None = None,
   ):
-    self._id = uuid.uuid4().hex
+    if resume not in {None, "allow", "must", "never"}:
+      raise ValueError("resume must be 'allow', 'must', 'never', or None")
+    if resume is not None and id is None:
+      raise ValueError("resume requires an explicit run id")
+    self._id = _text(id, "id", optional=True) or uuid.uuid4().hex
     self._project = _text(project, "project")
     self._name = _text(name, "name", optional=True) or f"run-{self._id[:8]}"
     self._group = _text(group, "group", optional=True)
@@ -145,6 +169,13 @@ class Run:
     self._tags = _tags(tags)
     self._notes = _notes(notes)
     self._on_close = on_close
+    self._remote_url = _remote(remote)
+    if not isinstance(sync_timeout, numbers.Real) or isinstance(sync_timeout, bool) or not math.isfinite(sync_timeout) or sync_timeout <= 0:  # pyright: ignore[reportUnnecessaryIsInstance]
+      raise ValueError("sync_timeout must be a positive finite number")
+    self._sync_timeout = float(sync_timeout)
+    token = os.environ.get("WATERDROPBLOB_WRITE_TOKEN", "")
+    if self._remote_url and not token:
+      raise ValueError("WATERDROPBLOB_WRITE_TOKEN is required when remote sync is enabled")
     self._store = Store(dir)
     self._dir = str(self._store.root)
     self._queue: queue.Queue[_Log | _Finish] = queue.Queue()
@@ -156,23 +187,60 @@ class Run:
     self._finish_done = threading.Event()
     self._writer_stopped = threading.Event()
     self._writer_error: BaseException | None = None
+    self._finish_error: BaseException | None = None
+    self._final_run: dict[str, Any] | None = None
+    self._end_logged = False
+    self._resumed = False
+    self._syncer: RemoteSyncer | None = None
     try:
-      self._store.create_run(
-        run_id=self._id,
-        project=self._project,
-        name=self._name,
-        group=self._group,
-        config=self._config,
-        tags=self._tags,
-        notes=self._notes,
-        created_at=time.time(),
-      )
+      existing = None
+      if id is not None:
+        try:
+          existing = self._store.get_run(self._id)
+        except KeyError:
+          existing = None
+      if existing is not None:
+        if resume not in {"allow", "must"}:
+          raise ValueError(f"run {self._id!r} already exists; use resume='allow' or resume='must'")
+        resumed = self._store.resume_run(self._id, time.time())
+        self._project = resumed["project"]
+        self._name = resumed["name"]
+        self._group = resumed["group"]
+        self._config = resumed["config"]
+        self._tags = list(resumed["tags"])
+        self._notes = resumed["notes"]
+        self._last_step = int(resumed["last_step"])
+        self._resumed = True
+      else:
+        if resume == "must":
+          raise KeyError(f"cannot resume unknown run {self._id!r}")
+        self._store.create_run(
+          run_id=self._id,
+          project=self._project,
+          name=self._name,
+          group=self._group,
+          config=self._config,
+          tags=self._tags,
+          notes=self._notes,
+          created_at=time.time(),
+        )
+      self._writer = threading.Thread(target=self._writer_main, name=f"waterdropblob-{self._id[:8]}", daemon=True)
+      self._writer.start()
+      if self._remote_url:
+        self._syncer = RemoteSyncer(self._store.root, self._id, self._remote_url, token)
+        self._syncer.start()
     except BaseException:
       self._store.close()
       raise
-    self._writer = threading.Thread(target=self._writer_main, name=f"waterdropblob-{self._id[:8]}", daemon=True)
-    self._writer.start()
     atexit.register(self._atexit)
+    action = "resumed" if self._resumed else "started"
+    print(
+      f"waterdropblob: run {self._id} {action} "
+      f"(project={self._project!r} name={self._name!r} group={self._group!r} db={self._dir})",
+      file=sys.stderr,
+    )
+    if self._remote_url:
+      print(f"waterdropblob: run {self._id} syncing to {self._remote_url}", file=sys.stderr)
 
   @property
   def id(self) -> str:
@@ -256,6 +324,9 @@ class Run:
         first = self._queue.get()
         if isinstance(first, _Finish):
           self._store.write(self._id, [], finish=True, exit_code=first.exit_code, finished_at=time.time())
+          self._final_run = self._store.get_run(self._id)
+          if self._syncer:
+            self._syncer.notify()
           self._finish_done.set()
           return
         entries = [(first.step, first.values, first.logged_at)]
@@ -280,7 +351,10 @@ class Run:
           exit_code=0 if pending_finish is None else pending_finish.exit_code,
           finished_at=time.time() if pending_finish is not None else None,
         )
+        if self._syncer:
+          self._syncer.notify()
         if pending_finish is not None:
+          self._final_run = self._store.get_run(self._id)
           self._finish_done.set()
           return
     except BaseException as e:
@@ -291,11 +365,7 @@ class Run:
       self._store.close()
 
   def finish(self, exit_code: int = 0) -> None:
-    """Flush queued metrics and mark the run finished.
-
-    Concurrent and repeated calls are safe. The first call supplies the exit code.
-    Any asynchronous writer exception is re-raised here.
-    """
+    """Flush local writes and, when enabled, synchronize the final revision."""
     if isinstance(exit_code, bool) or not isinstance(exit_code, numbers.Integral):
       raise TypeError("exit_code must be an integer")
     exit_code = int(exit_code)
@@ -307,17 +377,47 @@ class Run:
       if self._writer_stopped.is_set():
         break
     with self._lock:
+      if self._finished:
+        if self._finish_error is not None:
+          raise self._finish_error
+        return
+      acknowledged = None
+      error: BaseException | None = None
       try:
         self._raise_writer_error()
+        if self._syncer:
+          acknowledged = self._syncer.finish(self._sync_timeout)
+      except BaseException as e:
+        error = e
+        self._finish_error = e
       finally:
         self._finished = True
+        self._log_finished(acknowledged, error)
         self._notify_close()
         atexit.unregister(self._atexit)
+      if error is not None:
+        raise error
+
+  def _log_finished(self, acknowledged: int | None, error: BaseException | None) -> None:
+    if self._end_logged:
+      return
+    self._end_logged = True
+    status = "finished" if self._final_run is None else self._final_run["status"]
+    revision = 0 if self._final_run is None else int(self._final_run["revision"])
+    print(f"waterdropblob: run {self._id} finished (status={status}, revision={revision})", file=sys.stderr)
+    if self._remote_url:
+      synced = self._syncer.last_ack_revision if self._syncer else 0
+      if error is not None:
+        print(f"waterdropblob: run {self._id} sync incomplete: {synced}/{revision} to {self._remote_url} ({error})", file=sys.stderr)
+      else:
+        print(f"waterdropblob: run {self._id} synced revision {acknowledged} to {self._remote_url}", file=sys.stderr)
 
   def _notify_close(self) -> None:
     if self._close_notified:
       return
     self._close_notified = True
+    if self._syncer:
+      self._syncer.close()
     if self._on_close is not None:
       self._on_close(self)
 

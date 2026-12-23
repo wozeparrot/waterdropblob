@@ -41,7 +41,8 @@ class ProcessIntegrationTests(unittest.TestCase):
       check=False,
     )
     self.assertEqual(result.returncode, 0, msg=f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}")
-    self.assertEqual(result.stderr, "")
+    self.assertIn("started", result.stderr)
+    self.assertIn("finished", result.stderr)
     return result.stdout.strip()
 
   def test_xdg_default_and_atexit_flush(self):
@@ -89,7 +90,8 @@ class ProcessIntegrationTests(unittest.TestCase):
     ids = []
     for process, stdout, stderr in results:
       self.assertEqual(process.returncode, 0, msg=f"stdout:\n{stdout}\nstderr:\n{stderr}")
-      self.assertEqual(stderr, "")
+      self.assertIn("started", stderr)
+      self.assertIn("finished", stderr)
       ids.append(stdout.strip())
     with Store(self.root / "state" / "waterdropblob") as store:
       runs = store.list_runs()

@@ -37,7 +37,7 @@ Open the loopback URL printed at startup. Use `--no-open` to suppress the browse
 The intentionally small public surface is:
 
 ```python
-init(project="default", name=None, group=None, config=None, dir=None, tags=None, notes=None) -> Run
+init(project="default", name=None, group=None, config=None, dir=None, tags=None, notes=None, id=None, resume=None, remote=None, sync_timeout=30.0) -> Run
 log(data, step=None) -> None
 finish(exit_code=0) -> None
 ```
@@ -51,7 +51,14 @@ Both module-level calls and `run.log(...)` / `run.finish(...)` work. A run is al
 - Logging is batched on a background SQLite writer. `finish()` drains the writer, commits the terminal state, and reports deferred errors. It is safe to call more than once.
 - Interpreter shutdown makes a best-effort flush; a hard crash can lose the last small batch.
 
-Unsupported W&B/Trackio features are deliberately not accepted as silent no-ops. There is no implicit network access.
+Unsupported W&B/Trackio features are deliberately not accepted as silent no-ops. Network access is used only when `remote` or `WATERDROPBLOB_REMOTE` is explicitly configured.
+
+Startup prints the run ID and local database path, plus the remote URL when sync is enabled. Finishing prints the run ID, status, revision, and remote acknowledgement. Resume preserves the original run metadata and last step:
+
+```python
+wandb.init(id="my-run-id", resume="allow", project="image-models")  # Create or reopen.
+wandb.init(id="my-run-id", resume="must", project="image-models")   # Must already exist.
+```
 
 ## Storage
 
@@ -67,6 +74,21 @@ Runs have stable UUIDs and monotonically increasing internal revisions. Metric r
 
 SQLite WAL mode permits the dashboard to observe active runs. Use SQLite's backup mechanism for live backups rather than copying a database while it is being written.
 
+## Continuous remote sync
+
+Set a remote URL and write token before calling `init()`:
+
+```console
+export WATERDROPBLOB_REMOTE=https://metrics.example.com
+export WATERDROPBLOB_WRITE_TOKEN=your-secret
+```
+
+Every local commit remains in SQLite first. A background sync worker exports new revisions to the remote server, so `log()` never performs network I/O. The outbox supports retries, offline logging, backpressure, and idempotent replay. `remote="off"` overrides the environment for a local-only run.
+
+`finish()` drains local writes and waits up to `sync_timeout` seconds (30 by default) for the final remote acknowledgement. A failure raises `waterdropblob.SyncError` with the acknowledged and final revisions; the local run is still safely finished. Resume later to continue from the last acknowledged revision.
+
+Sync checkpoints are stored locally in `sync_state` without the write token. The remote dashboard shows metrics while the run is still active and marks it finished only after the final revision arrives.
+
 ## Dashboard
 
 The vendored Alpine.js application provides:
@@ -81,7 +103,29 @@ The vendored Alpine.js application provides:
 - Responsive navigation, reconnecting/offline states, and accessible empty/error states.
 - A local DarkQuark theme with no CDN assets, JavaScript build, or Python web framework.
 
-The local server binds only to loopback, checks Host and Origin headers, and serves a read-only dashboard without login or tokens. It is not a public ingestion server. Remote upload and authenticated hosting are designed as a later, explicit layer over the versioned `/api/v1` API.
+The local `ui` server binds only to loopback, checks Host and Origin headers, and serves a read-only dashboard without login or tokens. It is not an ingestion server.
+
+## Hosting
+
+Run the public dashboard and authenticated ingestion server:
+
+```console
+WATERDROPBLOB_WRITE_TOKEN=your-secret waterdropblob serve \
+  --dir /var/lib/waterdropblob \
+  --host 0.0.0.0 \
+  --port 8000
+```
+
+Dashboard and read API routes are public. `POST /api/v1/runs/{run_id}/batches` requires `Authorization: Bearer <write-token>`. Missing or invalid tokens are rejected, and local `ui` remains read-only.
+
+Use HTTPS through a reverse proxy for real deployments. Do not expose the write token over public plain HTTP. Tokens are never written to SQLite, run configuration, URLs, or startup logs.
+
+Backfill or repair an existing local run with the same idempotent ingestion path:
+
+```console
+WATERDROPBLOB_WRITE_TOKEN=your-secret \
+  waterdropblob upload RUN_ID --remote https://metrics.example.com
+```
 
 ## Nix
 
